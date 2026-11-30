@@ -2,36 +2,222 @@ import AppKit
 import SwiftUI
 import MinpodKit
 
-enum MetalImage {
-    static let tile: NSImage = {
-        let size = NSSize(width: 4, height: 64)
-        let image = NSImage(size: size)
-        image.lockFocus()
-        let gradient = NSGradient(colors: [
-            NSColor(calibratedWhite: 0.80, alpha: 1),
-            NSColor(calibratedWhite: 0.72, alpha: 1),
-            NSColor(calibratedWhite: 0.76, alpha: 1)
-        ])
-        gradient?.draw(in: NSRect(origin: .zero, size: size), angle: -90)
-        for y in stride(from: 0, to: Int(size.height), by: 1) {
-            let color: NSColor = y.isMultiple(of: 2)
-                ? NSColor.white.withAlphaComponent(0.16)
-                : NSColor.black.withAlphaComponent(0.05)
-            color.setFill()
-            NSRect(x: 0, y: CGFloat(y), width: size.width, height: 1).fill()
-        }
-        image.unlockFocus()
-        return image
-    }()
-}
+// MARK: - Window gradient
 
-struct BrushedMetal: View {
+/// The light gray gradient behind the toolbar and status bar.
+struct ChromeGradient: View {
+    var top: NSColor = iTunesTheme.chromeTop
+    var bottom: NSColor = iTunesTheme.chromeBottom
+
     var body: some View {
-        Image(nsImage: MetalImage.tile)
-            .resizable(resizingMode: .tile)
-            .allowsHitTesting(false)
+        LinearGradient(
+            colors: [Color(nsColor: top), Color(nsColor: bottom)],
+            startPoint: .top, endPoint: .bottom
+        )
+        .allowsHitTesting(false)
     }
 }
+
+// MARK: - Flat buttons
+
+/// iTunes 11's borderless controls: a dark glyph etched with a white shadow
+/// that darkens while pressed.
+struct FlatGlyphStyle: ButtonStyle {
+    var on: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(on
+                ? Color(red: 0.16, green: 0.45, blue: 0.86)
+                : Color(nsColor: iTunesTheme.glyph).opacity(configuration.isPressed ? 1 : 0.92))
+            .brightness(configuration.isPressed ? -0.15 : 0)
+            .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 1)
+            .contentShape(Rectangle())
+    }
+}
+
+/// Previous, play/pause and next in the top-left of the toolbar.
+struct TransportButton: View {
+    var symbol: String
+    var size: CGFloat
+    var help: String
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .regular))
+                .frame(width: size * 1.9, height: 28)
+        }
+        .buttonStyle(FlatGlyphStyle())
+        .focusable(false)
+        .help(help)
+    }
+}
+
+/// Small borderless glyph button for the status bar and the LCD.
+struct BarButton: View {
+    var symbol: String
+    var help: String
+    var on: Bool = false
+    var enabled: Bool = true
+    var size: CGFloat = 12
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .semibold))
+                .frame(width: size + 10, height: size + 8)
+        }
+        .buttonStyle(FlatGlyphStyle(on: on))
+        .focusable(false)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
+        .help(help)
+    }
+}
+
+// MARK: - Sliders
+
+/// Thin dark groove with a round white knob: iTunes 11's volume slider.
+struct ThinSlider: View {
+    var value: Double
+    var onChange: (Double) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let knob: CGFloat = 13
+            let width = max(geo.size.width, knob + 1)
+            let x = (width - knob) * min(1, max(0, value))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(LinearGradient(colors: [Color(white: 0.42), Color(white: 0.58)], startPoint: .top, endPoint: .bottom))
+                    .frame(height: 3)
+                    .shadow(color: Color.white.opacity(0.8), radius: 0, x: 0, y: 1)
+                Circle()
+                    .fill(LinearGradient(colors: [Color.white, Color(white: 0.86)], startPoint: .top, endPoint: .bottom))
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.35), lineWidth: 0.7))
+                    .shadow(color: Color.black.opacity(0.25), radius: 0.8, x: 0, y: 0.6)
+                    .frame(width: knob, height: knob)
+                    .offset(x: x)
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0).onChanged { drag in
+                    let fraction = (drag.location.x - knob / 2) / (width - knob)
+                    onChange(min(1, max(0, Double(fraction))))
+                }
+            )
+        }
+        .frame(height: 15)
+    }
+}
+
+struct VolumeSlider: View {
+    var volume: Double
+    var onChange: (Double) -> Void
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "speaker.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(Color(nsColor: iTunesTheme.glyph))
+            ThinSlider(value: volume, onChange: onChange)
+                .frame(width: 80)
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(Color(nsColor: iTunesTheme.glyph))
+        }
+    }
+}
+
+/// Song position in the LCD: a thin rounded groove that fills dark gray.
+struct LCDProgress: View {
+    var progress: Double
+    var enabled: Bool
+    var onSeek: (Double) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 8)
+            let x = width * min(1, max(0, progress))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color(white: 0.97))
+                    .overlay(Capsule().strokeBorder(Color(white: 0.55), lineWidth: 0.8))
+                    .frame(height: 5)
+                Capsule()
+                    .fill(Color(white: 0.38))
+                    .frame(width: max(5, x), height: 5)
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0).onChanged { drag in
+                    guard enabled else { return }
+                    onSeek(min(1, max(0, Double(drag.location.x / width))))
+                }
+            )
+        }
+        .frame(height: 10)
+    }
+}
+
+/// The silver display in the middle of the toolbar.
+struct LCDPanel<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+        content
+            .frame(maxWidth: .infinity)
+            .frame(height: 46)
+            .background(
+                LinearGradient(
+                    colors: [Color(nsColor: iTunesTheme.lcdTop), Color(nsColor: iTunesTheme.lcdBottom)],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+            .overlay(alignment: .top) {
+                LinearGradient(colors: [Color.black.opacity(0.08), Color.black.opacity(0)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 3)
+                    .allowsHitTesting(false)
+            }
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Color(nsColor: iTunesTheme.lcdBorder), lineWidth: 1))
+            .shadow(color: Color.white.opacity(0.8), radius: 0, x: 0, y: 1)
+    }
+}
+
+/// Square album art at the left of the LCD, or a gray note when there's none.
+struct LCDArtwork: View {
+    var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                LinearGradient(colors: [Color(white: 0.90), Color(white: 0.78)], startPoint: .top, endPoint: .bottom)
+                Image(systemName: "music.note")
+                    .font(.system(size: 20, weight: .light))
+                    .foregroundStyle(Color(white: 0.55))
+            }
+        }
+        .frame(width: 46, height: 46)
+        .clipped()
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(Color(nsColor: iTunesTheme.lcdBorder)).frame(width: 1)
+        }
+    }
+}
+
+// MARK: - Scrollers
 
 @MainActor
 func installAquaScrollers(_ scroll: NSScrollView, horizontal: Bool) {
@@ -47,7 +233,7 @@ func installAquaScrollers(_ scroll: NSScrollView, horizontal: Bool) {
     scroll.horizontalScroller?.scrollerStyle = .legacy
 }
 
-/// Blue capsule scrollbar from Mac OS X Tiger, the one iTunes used in these screenshots.
+/// Mountain Lion's always-visible scroll bar: a pale track and a gray capsule knob.
 final class AquaScroller: NSScroller {
     override class var isCompatibleWithOverlayScrollers: Bool { false }
 
@@ -58,257 +244,78 @@ final class AquaScroller: NSScroller {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         scrollerStyle = .legacy
-        wantsLayer = false
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         scrollerStyle = .legacy
-        wantsLayer = false
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let slot = rect(for: .knobSlot)
-        NSColor(calibratedWhite: 0.90, alpha: 1).setFill()
-        slot.fill()
-        NSColor(calibratedWhite: 0.72, alpha: 1).setStroke()
-        let border = NSBezierPath(rect: slot.insetBy(dx: 0.5, dy: 0.5))
-        border.lineWidth = 1
-        border.stroke()
-
         let vertical = bounds.height >= bounds.width
+        NSGradient(colors: [NSColor(calibratedWhite: 0.93, alpha: 1), NSColor(calibratedWhite: 0.98, alpha: 1)])?
+            .draw(in: bounds, angle: vertical ? 0 : 90)
+        NSColor(calibratedWhite: 0.85, alpha: 1).setFill()
+        if vertical {
+            NSRect(x: 0, y: 0, width: 1, height: bounds.height).fill()
+        } else {
+            NSRect(x: 0, y: isFlipped ? 0 : bounds.maxY - 1, width: bounds.width, height: 1).fill()
+        }
+
+        let slot = rect(for: .knobSlot)
         let slotLen = max(vertical ? slot.height : slot.width, 1)
         var knob = rect(for: .knob)
         let knobLen = vertical ? knob.height : knob.width
-        // A knob that fills the track is the "everything fits" state. iTunes keeps
-        // that as an empty groove, not a solid blue bar.
-        // A thumb that nearly fills the groove means there is nothing to scroll.
-        // iTunes leaves that as an empty track instead of a solid blue bar.
-        if knobLen / slotLen > 0.8 { return }
-        knob = knob.insetBy(dx: vertical ? 2.5 : 1, dy: vertical ? 1 : 2.5)
+        // Nothing to scroll: leave the track empty.
+        if knobLen / slotLen > 0.97 || knob.isEmpty { return }
+        knob = knob.insetBy(dx: vertical ? 4 : 2, dy: vertical ? 2 : 4)
         guard knob.width >= 4, knob.height >= 4 else { return }
         let radius = min(knob.width, knob.height) / 2
         let path = NSBezierPath(roundedRect: knob, xRadius: radius, yRadius: radius)
-        NSGradient(colors: [
-            NSColor(calibratedRed: 0.72, green: 0.90, blue: 1, alpha: 1),
-            NSColor(calibratedRed: 0.22, green: 0.58, blue: 0.96, alpha: 1),
-            NSColor(calibratedRed: 0.06, green: 0.36, blue: 0.82, alpha: 1)
-        ])?.draw(in: path, angle: vertical ? -90 : 0)
-        NSGraphicsContext.saveGraphicsState()
-        path.addClip()
-        NSGradient(colors: [
-            NSColor.white.withAlphaComponent(0.05),
-            NSColor.white.withAlphaComponent(0.75)
-        ])?.draw(in: NSRect(x: knob.minX, y: knob.midY, width: knob.width, height: knob.height / 2), angle: 90)
-        NSGraphicsContext.restoreGraphicsState()
-        NSColor(calibratedRed: 0.05, green: 0.28, blue: 0.62, alpha: 1).setStroke()
-        path.lineWidth = 0.8
-        path.stroke()
-    }
-}
-
-struct RoundMetalButton: View {
-    var symbol: String
-    var help: String
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 8, weight: .bold))
-                .frame(width: 26, height: 18)
-        }
-        .buttonStyle(MetalBezelStyle(radius: 9))
-        .help(help)
-    }
-}
-
-struct SquareMetalButton: View {
-    var symbol: String
-    var help: String
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .medium))
-                .frame(width: 22, height: 16)
-        }
-        .buttonStyle(MetalBezelStyle(radius: 3))
-        .help(help)
-    }
-}
-
-struct MetalBezelStyle: ButtonStyle {
-    var radius: CGFloat
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(Color(white: 0.12))
-            .background(
-                LinearGradient(
-                    colors: configuration.isPressed
-                        ? [Color(white: 0.62), Color(white: 0.78)]
-                        : [Color(white: 0.98), Color(white: 0.72)],
-                    startPoint: .top, endPoint: .bottom
-                )
-            )
-            .clipShape(RoundedRectangle(cornerRadius: radius))
-            .overlay(RoundedRectangle(cornerRadius: radius).stroke(Color.black.opacity(0.55), lineWidth: 1))
-            .shadow(color: .white.opacity(0.8), radius: 0, y: 1)
-    }
-}
-
-struct LCDSlider: View {
-    var progress: Double
-    var enabled: Bool
-    var onSeek: (Double) -> Void
-
-    var body: some View {
-        GeometryReader { geo in
-            let width = max(geo.size.width, 1)
-            let x = width * min(1, max(0, progress))
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.black.opacity(0.28))
-                    .frame(height: 4)
-                    .padding(.horizontal, 5)
-                Circle()
-                    .fill(
-                        LinearGradient(colors: [Color(white: 0.95), Color(white: 0.62)], startPoint: .top, endPoint: .bottom)
-                    )
-                    .overlay(Circle().stroke(Color.black.opacity(0.55), lineWidth: 0.6))
-                    .frame(width: 12, height: 12)
-                    .offset(x: min(max(0, x - 6), width - 12))
-            }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0).onChanged { value in
-                    guard enabled else { return }
-                    onSeek(min(1, max(0, value.location.x / width)))
-                }
-            )
-        }
-        .frame(height: 14)
-    }
-}
-
-struct VolumeSlider: View {
-    var volume: Double
-    var onChange: (Double) -> Void
-
-    var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: "speaker.fill")
-                .font(.system(size: 7))
-                .foregroundStyle(Color(white: 0.25))
-            LCDSlider(progress: volume, enabled: true, onSeek: onChange)
-                .frame(width: 78)
-            Image(systemName: "speaker.wave.2.fill")
-                .font(.system(size: 8))
-                .foregroundStyle(Color(white: 0.25))
-        }
-    }
-}
-
-struct BrowseEye: View {
-    var on: Bool
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: on ? [Color(white: 0.7), Color(white: 0.9)] : [Color(white: 0.98), Color(white: 0.75)],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                )
-            Circle().stroke(Color.black.opacity(0.5), lineWidth: 1)
-            Circle().fill(Color(red: 0.22, green: 0.48, blue: 0.86)).padding(4)
-            Circle().fill(Color(red: 0.35, green: 0.78, blue: 0.38)).padding(7)
-            Circle().fill(Color(red: 0.95, green: 0.85, blue: 0.25)).padding(9)
-            Circle().fill(Color.black).padding(11)
-            Circle().fill(Color.white).frame(width: 3, height: 3).offset(x: -2, y: -2)
-        }
-        .frame(width: 28, height: 28)
-        .shadow(color: .white.opacity(0.7), radius: 0, y: 1)
-    }
-}
-
-struct BrowserBar: View {
-    var tracks: [Track]
-    @Binding var genre: String?
-    @Binding var artist: String?
-    @Binding var album: String?
-
-    private var genres: [String] { unique(\.genre, in: tracks) }
-    private var artists: [String] {
-        unique(\.artist, in: tracks.filter { genre == nil || $0.genre == genre })
-    }
-    private var albums: [String] {
-        unique(\.album, in: tracks.filter {
-            (genre == nil || $0.genre == genre) && (artist == nil || $0.artist == artist)
-        })
-    }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            FilterColumn(choices: genres, selection: genre) {
-                genre = $0
-                artist = nil
-                album = nil
-            }
-            Rectangle().fill(Color(white: 0.7)).frame(width: 1)
-            FilterColumn(choices: artists, selection: artist) {
-                artist = $0
-                album = nil
-            }
-            Rectangle().fill(Color(white: 0.7)).frame(width: 1)
-            FilterColumn(choices: albums, selection: album) {
-                album = $0
-            }
-        }
-        .frame(height: 128)
-        .background(Color.white)
-    }
-
-    private func unique(_ key: KeyPath<Track, String>, in rows: [Track]) -> [String] {
-        Array(Set(rows.map { $0[keyPath: key] })).sorted {
-            $0.localizedStandardCompare($1) == .orderedAscending
-        }
+        NSColor(calibratedWhite: 0.0, alpha: 0.32).setFill()
+        path.fill()
     }
 }
 
 struct FilterColumn: View {
+    var title: String
+    var plural: String
     var choices: [String]
     var selection: String?
     var onSelect: (String?) -> Void
 
     var body: some View {
-        FilterList(choices: choices, selection: selection, onSelect: onSelect)
+        FilterList(title: title, plural: plural, choices: choices, selection: selection, onSelect: onSelect)
     }
 }
 
 struct FilterList: NSViewRepresentable {
+    var title: String
+    var plural: String
     var choices: [String]
     var selection: String?
     var onSelect: (String?) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect) }
+    func makeCoordinator() -> Coordinator { Coordinator(singular: title, plural: plural, onSelect: onSelect) }
 
     func makeNSView(context: Context) -> NSScrollView {
         let table = NSTableView()
-        table.headerView = nil
+        table.headerView = NSTableHeaderView()
         table.style = .plain
         table.selectionHighlightStyle = .none
         table.backgroundColor = .white
-        table.rowHeight = 16
+        table.rowHeight = 17
         table.intercellSpacing = NSSize(width: 0, height: 0)
         table.focusRingType = .none
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("filter"))
         column.resizingMask = .autoresizingMask
+        let header = iTunesHeaderCell()
+        header.stringValue = title
+        header.alignment = .left
+        column.headerCell = header
+        column.title = title
         table.addTableColumn(column)
+        table.headerView?.frame.size.height = 17
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
         context.coordinator.table = table
@@ -341,9 +348,15 @@ struct FilterList: NSViewRepresentable {
         var selection: String?
         var onSelect: (String?) -> Void
         var applying = false
+        let singular: String
+        let plural: String
         weak var table: NSTableView?
 
-        init(onSelect: @escaping (String?) -> Void) { self.onSelect = onSelect }
+        init(singular: String, plural: String, onSelect: @escaping (String?) -> Void) {
+            self.singular = singular
+            self.plural = plural
+            self.onSelect = onSelect
+        }
 
         func numberOfRows(in tableView: NSTableView) -> Int { choices.count + 1 }
 
@@ -351,7 +364,10 @@ struct FilterList: NSViewRepresentable {
             let id = NSUserInterfaceItemIdentifier("filterCell")
             let cell = tableView.makeView(withIdentifier: id, owner: self) as? SongTextCell ?? SongTextCell(align: .left)
             cell.identifier = id
-            cell.textField?.stringValue = row == 0 ? "All" : display(choices[row - 1])
+            let n = choices.count
+            cell.textField?.stringValue = row == 0
+                ? "All (\(n) \(n == 1 ? singular : plural))"
+                : display(choices[row - 1])
             cell.textField?.font = iTunesTheme.text(11)
             return cell
         }

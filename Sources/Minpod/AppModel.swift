@@ -3,6 +3,7 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 import MinpodKit
+import MinpodUI
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -21,12 +22,17 @@ final class AppModel: ObservableObject {
     @Published var playhead: TimeInterval = 0
     @Published var playDuration: TimeInterval = 0
     @Published var playbackVolume: Double = 0.8
+    @Published var shuffle = false
+    /// 0 = off, 1 = repeat all, 2 = repeat one.
+    @Published var repeatMode = 0
 
     private let detector = IPodDetector()
     private var audio: AVAudioPlayer?
     private let playbackBridge = PlaybackBridge()
     private var ticker: Timer?
     private var playQueue: [UInt32] = []
+    /// The queue in list order, so turning shuffle off restores it.
+    private var baseQueue: [UInt32] = []
     private var playIndex = 0
 
     init() {
@@ -79,6 +85,19 @@ final class AppModel: ObservableObject {
 
     func fileURL(for track: Track) -> URL? {
         device?.fileURL(forIPodPath: track.ipodPath)
+    }
+
+    /// File ▸ Add to Library…: pick songs or folders and copy them onto the iPod.
+    func chooseAndAddFiles() {
+        guard device != nil, !isBusy else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Add to Library"
+        panel.prompt = "Choose"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+        handleDrop(urls: panel.urls)
     }
 
     /// Dropped files are copied onto the iPod. A playlist id also adds the new songs to that playlist.
@@ -352,9 +371,37 @@ final class AppModel: ObservableObject {
     // MARK: Playback
 
     func play(track: Track, queue: [Track]) {
-        playQueue = queue.map(\.id)
-        playIndex = queue.firstIndex(where: { $0.id == track.id }) ?? 0
+        baseQueue = queue.map(\.id)
+        if shuffle {
+            var rest = baseQueue.filter { $0 != track.id }
+            rest.shuffle()
+            playQueue = [track.id] + rest
+            playIndex = 0
+        } else {
+            playQueue = baseQueue
+            playIndex = baseQueue.firstIndex(of: track.id) ?? 0
+        }
         startCurrent()
+    }
+
+    func toggleShuffle() {
+        shuffle.toggle()
+        guard playQueue.indices.contains(playIndex) else { return }
+        let current = playQueue[playIndex]
+        if shuffle {
+            var rest = playQueue
+            rest.remove(at: playIndex)
+            rest.shuffle()
+            playQueue = [current] + rest
+            playIndex = 0
+        } else {
+            playQueue = baseQueue
+            playIndex = baseQueue.firstIndex(of: current) ?? 0
+        }
+    }
+
+    func cycleRepeat() {
+        repeatMode = (repeatMode + 1) % 3
     }
 
     func togglePlayback(queue: [Track], selected: Set<UInt32>) {
@@ -375,8 +422,13 @@ final class AppModel: ObservableObject {
     }
 
     func nextTrack() {
-        guard playIndex + 1 < playQueue.count else { return }
-        playIndex += 1
+        if playIndex + 1 < playQueue.count {
+            playIndex += 1
+        } else if repeatMode == 1, !playQueue.isEmpty {
+            playIndex = 0
+        } else {
+            return
+        }
         startCurrent()
     }
 
@@ -407,9 +459,69 @@ final class AppModel: ObservableObject {
         playhead = t
     }
 
+    // MARK: Up Next
+
+    /// Songs queued after the current one, in play order.
+    var upNext: [Track] {
+        guard playQueue.indices.contains(playIndex) else { return [] }
+        let byID = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return playQueue[(playIndex + 1)...].compactMap { byID[$0] }
+    }
+
+    /// Jump ahead to a song from Up Next; the songs after it stay queued.
+    func playFromUpNext(_ id: UInt32) {
+        guard let index = playQueue.indices.dropFirst(playIndex + 1).first(where: { playQueue[$0] == id }) else { return }
+        playIndex = index
+        startCurrent()
+    }
+
+    // MARK: Arrow-key scrubbing
+    //
+    // Moving an AVAudioPlayer's playhead many times a second while it plays
+    // crackles. Like iTunes, scrub silently: pause, move only the on-screen
+    // position, then seek once on release and fade the sound back in.
+
+    private var scrubPosition: TimeInterval?
+    private var resumeAfterScrub = false
+
+    func scrub(_ event: ScrubEvent) {
+        guard let audio, audio.duration.isFinite, audio.duration > 0 else { return }
+        switch event {
+        case .begin:
+            scrubPosition = audio.currentTime
+            resumeAfterScrub = audio.isPlaying
+            audio.pause()
+        case .move(let seconds):
+            guard let position = scrubPosition else { return }
+            let t = min(audio.duration, max(0, position + seconds))
+            scrubPosition = t
+            playhead = t
+        case .end:
+            guard let position = scrubPosition else { return }
+            scrubPosition = nil
+            if position >= audio.duration - 0.05 {
+                // Scrubbed off the end: move on, as if the song had finished.
+                trackFinished()
+                return
+            }
+            audio.currentTime = position
+            playhead = position
+            if resumeAfterScrub {
+                audio.volume = 0
+                audio.play()
+                audio.setVolume(Float(playbackVolume), fadeDuration: 0.06)
+            }
+        }
+    }
+
     func trackFinished() {
-        if playIndex + 1 < playQueue.count {
+        if repeatMode == 2 {
+            startCurrent()
+        } else if playIndex + 1 < playQueue.count {
             playIndex += 1
+            startCurrent()
+        } else if repeatMode == 1, !playQueue.isEmpty {
+            playIndex = 0
             startCurrent()
         } else {
             isPlaying = false
@@ -456,6 +568,7 @@ final class AppModel: ObservableObject {
         playhead = 0
         playDuration = 0
         playQueue = []
+        baseQueue = []
         stopTicker()
     }
 
@@ -463,7 +576,7 @@ final class AppModel: ObservableObject {
         stopTicker()
         ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, let audio = self.audio else { return }
+                guard let self, let audio = self.audio, self.scrubPosition == nil else { return }
                 self.playhead = audio.currentTime
                 if audio.duration.isFinite { self.playDuration = audio.duration }
             }

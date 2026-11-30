@@ -6,7 +6,8 @@
 #   make release    compile the optimized app
 #   make app        assemble build/Minpod.app
 #   make open       build the .app and open it
-#   make dmg        package build/Minpod.dmg
+#   make dmg        package and verify build/Minpod.dmg
+#   make release-github  test, build the DMG, tag and publish a GitHub release
 #   make doctor     scan a connected iPod (ARGS="…" forwarded)
 #   make icon       rebuild the icon (SRC=path/to/image)
 #   make clean      remove build products
@@ -15,7 +16,7 @@ SWIFT := swift
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build release test run app open dmg doctor icon clean
+.PHONY: help build release test run app open dmg release-github doctor icon clean
 
 help:
 	@printf '%s\n' \
@@ -25,7 +26,8 @@ help:
 		'make release    Compile the optimized app' \
 		'make app        Assemble build/Minpod.app' \
 		'make open       Build the .app and open it' \
-		'make dmg        Package build/Minpod.dmg' \
+		'make dmg        Package and verify build/Minpod.dmg' \
+		'make release-github  Test, build the DMG, tag and publish (NOTES=file)' \
 		'make doctor     Scan a connected iPod (ARGS="…" forwarded)' \
 		'make icon       Rebuild the icon (SRC=path/to/image)' \
 		'make clean      Remove build products'
@@ -50,6 +52,9 @@ open: app
 
 dmg:
 	./scripts/make-dmg.sh
+
+release-github:
+	./scripts/release.sh $(NOTES)
 
 doctor:
 	$(SWIFT) run MinpodDoctor $(ARGS)

@@ -28,6 +28,7 @@ public struct SongTable: NSViewRepresentable {
     public var onPlay: (Track) -> Void
     public var onToggle: () -> Void
     public var unchecked: Binding<Set<UInt32>>
+    public var onScrub: (ScrubEvent) -> Void
 
     public init(
         tracks: [Track],
@@ -53,7 +54,8 @@ public struct SongTable: NSViewRepresentable {
         onNewPlaylist: @escaping ([UInt32]) -> Void,
         onPlay: @escaping (Track) -> Void,
         onToggle: @escaping () -> Void,
-        unchecked: Binding<Set<UInt32>>
+        unchecked: Binding<Set<UInt32>>,
+        onScrub: @escaping (ScrubEvent) -> Void = { _ in }
     ) {
         self.tracks = tracks
         self.selection = selection
@@ -79,6 +81,7 @@ public struct SongTable: NSViewRepresentable {
         self.onPlay = onPlay
         self.onToggle = onToggle
         self.unchecked = unchecked
+        self.onScrub = onScrub
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -119,8 +122,8 @@ public struct SongTable: NSViewRepresentable {
             ("artist", "Artist", 140, .left),
             ("album", "Album", 150, .left),
             ("genre", "Genre", 90, .left),
-            ("rating", "Rating", 78, .center),
-            ("plays", "Plays", 48, .right),
+            ("rating", "My Rating", 80, .left),
+            ("plays", "Play Count", 70, .right),
         ]
         for (key, title, width, align) in columns {
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(key))
@@ -141,7 +144,7 @@ public struct SongTable: NSViewRepresentable {
         }
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         if let header = table.headerView {
-            header.frame.size.height = 18
+            header.frame.size.height = 19
         }
 
         let scroll = SongScrollView()
@@ -164,6 +167,8 @@ public struct SongTable: NSViewRepresentable {
         coord.parent = self
         guard let table = coord.table else { return }
         table.onToggle = { [weak coord] in coord?.parent.onToggle() }
+        table.scrubber.onScrub = { [weak coord] delta in coord?.parent.onScrub(.move(delta)) }
+        table.scrubber.onPhase = { [weak coord] phase in coord?.parent.onScrub(phase) }
         table.onPlaySelection = { [weak coord] in
             guard let coord else { return }
             let ids = coord.selectedIDs()
@@ -253,6 +258,7 @@ public struct SongTable: NSViewRepresentable {
             table.selectRowIndexes(indexes, byExtendingSelection: false)
             if let row = indexes.max() {
                 table.selectionAnchor = row
+                table.selectionLead = row
             }
             applyingSelection = false
         }
@@ -283,6 +289,8 @@ public struct SongTable: NSViewRepresentable {
         func toggleCheck(row: Int) {
             guard tracks.indices.contains(row), let table else { return }
             if !table.selectedRowIndexes.contains(row) {
+                table.selectionAnchor = row
+                table.selectionLead = row
                 table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             }
             let id = tracks[row].id
@@ -350,6 +358,9 @@ public struct SongTable: NSViewRepresentable {
         }
 
         public func tableViewSelectionDidChange(_ notification: Notification) {
+            // With the highlight style set to .none AppKit doesn't repaint rows
+            // that lose the selection, so they stay blue. Repaint them all.
+            if let table { refreshRowFocus(in: table) }
             guard !applyingSelection else { return }
             let ids = selectedIDs()
             if ids != parent.selection.wrappedValue {
@@ -416,6 +427,108 @@ public struct SongTable: NSViewRepresentable {
     }
 }
 
+/// Redraw selected rows after focus moves, so the highlight switches between
+/// Tiger's blue (focused) and light gray (not focused).
+@MainActor
+func refreshRowFocus(in table: NSTableView) {
+    table.enumerateAvailableRowViews { rowView, _ in
+        rowView.needsDisplay = true
+        let style = rowView.interiorBackgroundStyle
+        for column in 0..<rowView.numberOfColumns {
+            if let cell = rowView.view(atColumn: column) as? NSTableCellView {
+                cell.backgroundStyle = style
+            }
+        }
+    }
+}
+
+/// Call `selector` on `view` whenever its window gains or loses key status.
+@MainActor
+func observeKeyWindow(_ view: NSView, selector: Selector) {
+    let center = NotificationCenter.default
+    center.removeObserver(view, name: NSWindow.didBecomeKeyNotification, object: nil)
+    center.removeObserver(view, name: NSWindow.didResignKeyNotification, object: nil)
+    guard let window = view.window else { return }
+    center.addObserver(view, selector: selector, name: NSWindow.didBecomeKeyNotification, object: window)
+    center.addObserver(view, selector: selector, name: NSWindow.didResignKeyNotification, object: window)
+}
+
+/// How fast holding ← or → scrubs through the playing song. A tap jumps a few
+/// seconds; holding scrubs at a speed that climbs quickly at first, then more
+/// slowly (logarithmically) the longer the key stays down, up to a cap.
+public enum ScrubRamp {
+    /// Seconds a single tap moves.
+    public static let tapStep: TimeInterval = 5
+    /// How long the key must stay down before continuous scrubbing starts.
+    public static let holdDelay: TimeInterval = 0.3
+    /// Speed when scrubbing starts, in seconds of song per second held.
+    public static let startRate: Double = 4
+    /// Fastest scrub speed.
+    public static let maxRate: Double = 60
+    /// How steeply the speed climbs.
+    static let growth: Double = 14
+
+    /// Scrub speed after the key has been held `seconds` past the hold delay.
+    public static func rate(heldFor seconds: TimeInterval) -> Double {
+        min(maxRate, startRate + growth * log(1 + max(0, seconds)))
+    }
+}
+
+/// What holding ← or → asks the player to do. The player should stay silent
+/// between `begin` and `end` and only move the on-screen position for `move`;
+/// seeking audio dozens of times a second while it plays crackles.
+public enum ScrubEvent: Equatable, Sendable {
+    case begin
+    case move(TimeInterval)
+    case end
+}
+
+/// Runs the scrub while an arrow key is held.
+@MainActor
+final class ArrowScrubber {
+    private var timer: Timer?
+    private var pressedAt = Date()
+    private var lastTick = Date()
+    private(set) var direction: Double = 0
+    /// Each step, in seconds (negative goes back).
+    var onScrub: ((TimeInterval) -> Void)?
+    /// Called once when a press starts and once when it ends.
+    var onPhase: ((ScrubEvent) -> Void)?
+
+    var isActive: Bool { direction != 0 }
+
+    func begin(forward: Bool) {
+        end()
+        direction = forward ? 1 : -1
+        pressedAt = Date()
+        onPhase?(.begin)
+        onScrub?(direction * ScrubRamp.tapStep)
+        let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        lastTick = Date()
+    }
+
+    func end() {
+        timer?.invalidate()
+        timer = nil
+        guard direction != 0 else { return }
+        direction = 0
+        onPhase?(.end)
+    }
+
+    private func tick() {
+        let now = Date()
+        let dt = now.timeIntervalSince(lastTick)
+        lastTick = now
+        let held = now.timeIntervalSince(pressedAt) - ScrubRamp.holdDelay
+        guard held > 0 else { return }
+        onScrub?(direction * ScrubRamp.rate(heldFor: held) * dt)
+    }
+}
+
 final class SongTableView: NSTableView {
     var draggedTrackIDs: [UInt32] = []
     var onToggle: (() -> Void)?
@@ -423,8 +536,53 @@ final class SongTableView: NSTableView {
     var onGetInfo: (() -> Void)?
     var onDelete: (() -> Void)?
     var onDeleteFromDevice: (() -> Void)?
-    /// Row the plain arrow keys move away from. Shift-arrow extends back to it.
+    /// ← and → scrub the playing song; holding speeds up.
+    let scrubber = ArrowScrubber()
+    /// Fixed end of a Shift range: the last row clicked without Shift.
     var selectionAnchor = 0
+    /// Moving end: the row last clicked or arrowed to. Plain arrows move from
+    /// here and Shift-arrows move it, so the range grows or shrinks like iTunes.
+    var selectionLead = 0
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        perform(#selector(refreshFocusLook), with: nil, afterDelay: 0)
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        scrubber.end()
+        let ok = super.resignFirstResponder()
+        perform(#selector(refreshFocusLook), with: nil, afterDelay: 0)
+        return ok
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        observeKeyWindow(self, selector: #selector(refreshFocusLook))
+    }
+
+    @objc func refreshFocusLook() { refreshRowFocus(in: self) }
+
+    /// iTunes keeps the blue stripes running below the last song.
+    override func drawBackground(inClipRect clipRect: NSRect) {
+        NSColor.white.setFill()
+        clipRect.fill()
+        let height = rowHeight + intercellSpacing.height
+        guard height > 0 else { return }
+        let first = max(0, Int((clipRect.minY / height).rounded(.down)))
+        let last = max(first, Int((clipRect.maxY / height).rounded(.up)))
+        iTunesTheme.stripe.setFill()
+        for row in first...last where row % 2 == 1 {
+            NSRect(x: clipRect.minX, y: CGFloat(row) * height, width: clipRect.width, height: height).fill()
+        }
+    }
+
+    /// Check boxes and stars handle their own clicks.
+    override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
+        if responder is CheckCell || responder is StarRatingView { return true }
+        return super.validateProposedFirstResponder(responder, for: event)
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -433,8 +591,9 @@ final class SongTableView: NSTableView {
         let point = convert(event.locationInWindow, from: nil)
         let row = self.row(at: point)
         let flags = event.modifierFlags
-        if row >= 0, !flags.contains(.shift), !flags.contains(.command) {
-            selectionAnchor = row
+        if row >= 0 {
+            if !flags.contains(.shift) { selectionAnchor = row }
+            selectionLead = row
         }
         super.mouseDown(with: event)
     }
@@ -442,6 +601,15 @@ final class SongTableView: NSTableView {
     override func keyDown(with event: NSEvent) {
         let chars = event.charactersIgnoringModifiers ?? ""
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if (event.keyCode == 123 || event.keyCode == 124),
+           flags.isDisjoint(with: [.command, .option, .control, .shift]) {
+            // Key repeats are ignored: the scrubber's own timer sets the pace,
+            // so it doesn't depend on the keyboard repeat rate.
+            if !event.isARepeat || !scrubber.isActive {
+                scrubber.begin(forward: event.keyCode == 124)
+            }
+            return
+        }
         if event.keyCode == 125 || event.keyCode == 126 {
             moveSelection(down: event.keyCode == 125, extending: flags.contains(.shift))
             return
@@ -469,32 +637,48 @@ final class SongTableView: NSTableView {
         super.keyDown(with: event)
     }
 
-    /// Up and down move the highlight by one row. Holding Shift grows the
-    /// selection from the row that was clicked, which is what iTunes does.
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 123 || event.keyCode == 124 {
+            scrubber.end()
+            return
+        }
+        super.keyUp(with: event)
+    }
+
+    /// Up and down move the highlight by one row from the row last clicked or
+    /// arrowed to. Shift moves the free end of the range, so Shift-Down then
+    /// Shift-Up shrinks it back, as in iTunes.
     private func moveSelection(down: Bool, extending: Bool) {
         let count = numberOfRows
         guard count > 0 else { return }
         if selectedRowIndexes.isEmpty {
             let row = down ? 0 : count - 1
-            selectionAnchor = row
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            scrollRowToVisible(row)
+            select(row: row)
             return
         }
+        // If the lead fell out of the selection (deselected or the list changed),
+        // fall back to the edge in the direction of travel.
+        var lead = selectionLead
+        if !selectedRowIndexes.contains(lead) || lead >= count {
+            lead = down ? (selectedRowIndexes.last ?? 0) : (selectedRowIndexes.first ?? 0)
+        }
+        let next = down ? min(count - 1, lead + 1) : max(0, lead - 1)
         if extending {
-            let edge = down ? (selectedRowIndexes.last ?? selectionAnchor) : (selectedRowIndexes.first ?? selectionAnchor)
-            let next = down ? min(count - 1, edge + 1) : max(0, edge - 1)
-            let lower = min(selectionAnchor, next)
-            let upper = max(selectionAnchor, next)
-            selectRowIndexes(IndexSet(integersIn: lower...upper), byExtendingSelection: false)
+            let anchor = selectedRowIndexes.contains(selectionAnchor) ? selectionAnchor : lead
+            selectionAnchor = anchor
+            selectionLead = next
+            selectRowIndexes(IndexSet(integersIn: min(anchor, next)...max(anchor, next)), byExtendingSelection: false)
             scrollRowToVisible(next)
             return
         }
-        let current = down ? (selectedRowIndexes.last ?? 0) : (selectedRowIndexes.first ?? 0)
-        let next = down ? min(count - 1, current + 1) : max(0, current - 1)
-        selectionAnchor = next
-        selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
-        scrollRowToVisible(next)
+        select(row: next)
+    }
+
+    private func select(row: Int) {
+        selectionAnchor = row
+        selectionLead = row
+        selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        scrollRowToVisible(row)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -502,7 +686,7 @@ final class SongTableView: NSTableView {
         let row = self.row(at: point)
         guard row >= 0 else { return nil }
         if !selectedRowIndexes.contains(row) {
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            select(row: row)
         }
         guard let coord = dataSource as? SongTable.Coordinator else { return nil }
         return coord.makeMenu()
@@ -630,8 +814,54 @@ final class SongScrollView: NSScrollView {
 final class SongRowView: NSTableRowView {
     var rowIndex = 0
 
+    /// Tiger draws the selection blue only while the list has keyboard focus,
+    /// and light gray otherwise.
+    private var listHasFocus: Bool {
+        guard let table = superview as? NSTableView else { return true }
+        return iTunesTheme.hasFocus(table)
+    }
+
     override var interiorBackgroundStyle: NSView.BackgroundStyle {
-        isSelected ? .emphasized : .normal
+        isSelected && listHasFocus ? .emphasized : .normal
+    }
+
+    /// AppKit decides emphasis from the window alone and would give an
+    /// unfocused gray selection white text. Follow the list's own focus.
+    override var isEmphasized: Bool {
+        get { listHasFocus }
+        set { super.isEmphasized = newValue; applyCellStyle() }
+    }
+
+    private func applyCellStyle() {
+        let style = interiorBackgroundStyle
+        for column in 0..<numberOfColumns {
+            (view(atColumn: column) as? NSTableCellView)?.backgroundStyle = style
+        }
+    }
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        (subview as? NSTableCellView)?.backgroundStyle = interiorBackgroundStyle
+    }
+
+    /// Focus can change without a notification reaching the row, so match the
+    /// cells to the background right before every draw.
+    override func viewWillDraw() {
+        let style = interiorBackgroundStyle
+        for column in 0..<numberOfColumns {
+            if let cell = view(atColumn: column) as? NSTableCellView, cell.backgroundStyle != style {
+                cell.backgroundStyle = style
+            }
+        }
+        super.viewWillDraw()
+    }
+
+    override var isSelected: Bool {
+        didSet {
+            guard isSelected != oldValue else { return }
+            needsDisplay = true
+            applyCellStyle()
+        }
     }
 
     private var liveRow: Int {
@@ -644,7 +874,7 @@ final class SongRowView: NSTableRowView {
 
     override func drawBackground(in dirtyRect: NSRect) {
         if isSelected {
-            iTunesTheme.songSelection.setFill()
+            (listHasFocus ? iTunesTheme.songSelection : iTunesTheme.songSelectionInactive).setFill()
         } else if liveRow % 2 == 1 {
             iTunesTheme.stripe.setFill()
         } else {
@@ -681,8 +911,8 @@ final class CheckCell: NSView {
         mark.move(to: NSPoint(x: box.minX + 2.4, y: box.midY - 0.4))
         mark.line(to: NSPoint(x: box.minX + 5, y: box.minY + 2.6))
         mark.line(to: NSPoint(x: box.maxX - 2.2, y: box.maxY - 2.4))
-        NSColor(calibratedRed: 0.12, green: 0.36, blue: 0.78, alpha: 1).setStroke()
-        mark.lineWidth = 1.7
+        NSColor(calibratedWhite: 0.10, alpha: 1).setStroke()
+        mark.lineWidth = 1.6
         mark.lineCapStyle = .round
         mark.lineJoinStyle = .round
         mark.stroke()
@@ -758,16 +988,18 @@ final class iTunesHeaderCell: NSTableHeaderCell {
     var sortKey = ""
 
     override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
-        NSGradient(colors: [iTunesTheme.headerTop, iTunesTheme.headerBottom])?.draw(in: cellFrame, angle: -90)
-        iTunesTheme.headerSeparator.setFill()
-        NSRect(x: cellFrame.maxX - 1, y: cellFrame.minY + 3, width: 1, height: cellFrame.height - 6).fill()
-        iTunesTheme.headerLine.setFill()
-        NSRect(x: cellFrame.minX, y: cellFrame.minY, width: cellFrame.width, height: 1).fill()
-
         let active = isSortColumn(in: controlView)
+        iTunesTheme.drawGloss(active ? iTunesTheme.headerSortGloss : iTunesTheme.headerGloss, in: cellFrame, flipped: controlView.isFlipped)
+        iTunesTheme.headerSeparator.setFill()
+        NSRect(x: cellFrame.maxX - 1, y: cellFrame.minY, width: 1, height: cellFrame.height).fill()
+        // The header view is flipped: maxY is the bottom edge.
+        iTunesTheme.headerLine.setFill()
+        let flipped = controlView.isFlipped
+        NSRect(x: cellFrame.minX, y: flipped ? cellFrame.maxY - 1 : cellFrame.minY, width: cellFrame.width, height: 1).fill()
+
         let attrs: [NSAttributedString.Key: Any] = [
             .font: iTunesTheme.text(11),
-            .foregroundColor: NSColor(calibratedWhite: 0.15, alpha: 1)
+            .foregroundColor: NSColor(calibratedWhite: 0.05, alpha: 1)
         ]
         let title = stringValue as NSString
         let size = title.size(withAttributes: attrs)
@@ -784,7 +1016,9 @@ final class iTunesHeaderCell: NSTableHeaderCell {
 
         if active, let header = controlView as? NSTableHeaderView,
            let desc = header.tableView?.sortDescriptors.first {
-            drawTriangle(in: cellFrame, ascending: desc.ascending)
+            // Ascending points up on screen; the header view is flipped.
+            let apexHigherY = desc.ascending != controlView.isFlipped
+            drawTriangle(in: cellFrame, apexAtHigherY: apexHigherY)
         }
     }
 
@@ -794,7 +1028,7 @@ final class iTunesHeaderCell: NSTableHeaderCell {
         return key == sortKey
     }
 
-    private func drawTriangle(in cellFrame: NSRect, ascending: Bool) {
+    private func drawTriangle(in cellFrame: NSRect, apexAtHigherY ascending: Bool) {
         let x = cellFrame.maxX - 12
         let y = cellFrame.midY
         let path = NSBezierPath()

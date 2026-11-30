@@ -71,6 +71,7 @@ final class DragTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
         defer { window.close() }
@@ -109,8 +110,8 @@ final class DragTests: XCTestCase {
             board.writeObjects([dropped as NSURL])
             return board
         }())
-        XCTAssertEqual(source?.dataSource?.tableView?(source!, validateDrop: sourceInfo, proposedRow: 1, proposedDropOperation: .on), .copy)
-        XCTAssertEqual(source?.dataSource?.tableView?(source!, acceptDrop: sourceInfo, row: 1, dropOperation: .on), true)
+        XCTAssertEqual(source?.dataSource?.tableView?(source!, validateDrop: sourceInfo, proposedRow: 2, proposedDropOperation: .on), .copy)
+        XCTAssertEqual(source?.dataSource?.tableView?(source!, acceptDrop: sourceInfo, row: 2, dropOperation: .on), true)
         XCTAssertEqual(hostBox.importedPlaylist, 1)
 
         let trackBoard = NSPasteboard(name: NSPasteboard.Name("minpod-tracks-\(UUID().uuidString)"))
@@ -118,10 +119,10 @@ final class DragTests: XCTestCase {
         let promise = TrackPromise.make(track: track(), sourceURL: file, delegate: TrackPromiseDelegate())
         XCTAssertTrue(trackBoard.writeObjects([promise]))
         let trackInfo = FakeDraggingInfo(pasteboard: trackBoard)
-        XCTAssertEqual(source?.dataSource?.tableView?(source!, acceptDrop: trackInfo, row: 1, dropOperation: .on), true)
+        XCTAssertEqual(source?.dataSource?.tableView?(source!, acceptDrop: trackInfo, row: 2, dropOperation: .on), true)
         XCTAssertEqual(hostBox.addedToPlaylist?.0, 1)
         XCTAssertEqual(hostBox.addedToPlaylist?.1, [7])
-        XCTAssertEqual(source?.dataSource?.tableView?(source!, validateDrop: trackInfo, proposedRow: 0, proposedDropOperation: .on), [])
+        XCTAssertEqual(source?.dataSource?.tableView?(source!, validateDrop: trackInfo, proposedRow: 1, proposedDropOperation: .on), [])
 
         window.display()
         let cg = CGWindowListCreateImage(
@@ -132,7 +133,11 @@ final class DragTests: XCTestCase {
         )
         let rep = cg.map { NSBitmapImageRep(cgImage: $0) }
         let png = rep?.representation(using: .png, properties: [:])
-        let shot = URL(fileURLWithPath: "/tmp/minpod-itunes.png")
+        // Saved into the project's build/ folder so the look can be reviewed after `make test`.
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let shot = root.appendingPathComponent("build/minpod-itunes.png")
+        try? FileManager.default.createDirectory(at: shot.deletingLastPathComponent(), withIntermediateDirectories: true)
         try png?.write(to: shot)
         XCTAssertGreaterThan(png?.count ?? 0, 5_000)
     }
@@ -152,6 +157,7 @@ final class DragTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
         defer { window.close() }
@@ -222,7 +228,7 @@ private final class HostBox {
 
     var view: LibraryScreen {
         LibraryScreen(
-            deviceName: "Samir's iPod",
+            deviceName: "My iPod",
             source: .constant(.library),
             selection: .constant([7]),
             search: .constant(""),

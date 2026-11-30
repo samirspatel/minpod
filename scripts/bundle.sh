@@ -7,6 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 CONFIG="${1:-release}"
+VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 APP="$ROOT/build/Minpod.app"
 CONTENTS="$APP/Contents"
 
@@ -36,8 +37,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key><string>com.minpod.app</string>
     <key>CFBundleExecutable</key><string>Minpod</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>1.0.2</string>
+    <key>CFBundleVersion</key><string>__VERSION__</string>
+    <key>CFBundleShortVersionString</key><string>__VERSION__</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
@@ -45,6 +46,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+/usr/bin/sed -i '' "s|__VERSION__|$VERSION|g" "$CONTENTS/Info.plist"
 
 # Substitute the icon key (sed avoids a second heredoc).
 if [ -n "$ICON_LINE" ]; then
@@ -56,4 +59,4 @@ fi
 # Ad-hoc sign so the bundle has a stable identity for TCC prompts.
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 
-echo "Done: $APP"
+echo "Done: $APP ($VERSION)"
