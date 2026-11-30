@@ -20,6 +20,13 @@ struct MinpodApp: App {
                     NotificationCenter.default.post(name: .minpodNewPlaylist, object: nil)
                 }
                 .keyboardShortcut("n")
+                Button("Add to Library…") { model.chooseAndAddFiles() }
+                    .keyboardShortcut("o")
+                    .disabled(model.device == nil || model.isBusy)
+                Divider()
+                Button("Eject iPod") { model.eject() }
+                    .keyboardShortcut("e")
+                    .disabled(model.device == nil || model.isBusy)
             }
             CommandGroup(after: .pasteboard) {
                 Button("Get Info") {

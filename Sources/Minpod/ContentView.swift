@@ -17,6 +17,7 @@ struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @State private var search = ""
     @State private var selection = Set<UInt32>()
+    @State private var nowArtwork: NSImage?
     @State private var source: SourceItem = .library
     @State private var sortKey: String?
     @State private var sortAscending = true
@@ -67,6 +68,13 @@ struct ContentView: View {
         return ""
     }
 
+    /// "Artist — Album" under the title in the LCD, as iTunes 11 shows it.
+    private var nowSubtitle: String? {
+        guard let t = nowTrack else { return nil }
+        let parts = [t.artist, t.album].filter { !$0.isEmpty }
+        return parts.isEmpty ? " " : parts.joined(separator: " — ")
+    }
+
     private var nowTrack: Track? {
         guard let id = model.nowPlaying else { return nil }
         return model.tracks.first { $0.id == id }
@@ -96,7 +104,9 @@ struct ContentView: View {
             elapsed: clock(model.playhead),
             remaining: model.playDuration > 0 ? "-\(clock(max(0, model.playDuration - model.playhead)))" : "-0:00",
             nowTitle: nowTrack?.title ?? model.device?.displayName ?? "Minpod",
-            nowArtist: nowTrack?.artist ?? (model.device == nil ? "No iPod connected" : " "),
+            nowArtist: nowSubtitle ?? (model.device == nil
+                ? "No iPod connected"
+                : LibrarySummary.countPhrase(model.tracks.count, "song", "songs")),
             summary: summary,
             notice: model.notice,
             isBusy: model.isBusy,
@@ -143,10 +153,27 @@ struct ContentView: View {
             onNewPlaylist: { nameSheet = .create },
             volume: model.playbackVolume,
             onVolume: { model.setPlaybackVolume($0) },
-            unchecked: $unchecked
+            unchecked: $unchecked,
+            shuffle: model.shuffle,
+            repeatMode: model.repeatMode,
+            onShuffle: { model.toggleShuffle() },
+            onRepeat: { model.cycleRepeat() },
+            nowArtwork: nowArtwork,
+            onScrub: { model.scrub($0) },
+            total: clock(model.playDuration),
+            upNext: model.nowPlaying == nil ? [] : model.upNext,
+            onPlayUpNext: { model.playFromUpNext($0.id) }
         )
         .frame(minWidth: 920, minHeight: 540)
         .onChange(of: source) { _, _ in selection = [] }
+        .task(id: model.nowPlaying) {
+            // Load the playing song's embedded cover for the LCD.
+            nowArtwork = nil
+            guard let track = nowTrack, let url = model.fileURL(for: track) else { return }
+            let meta = await AudioMetadata.read(url: url)
+            guard !Task.isCancelled, let data = meta.artworkData else { return }
+            nowArtwork = NSImage(data: data)
+        }
         .onChange(of: model.playlists.map(\.id)) { _, ids in
             if case .playlist(let id) = source, !ids.contains(id) { source = .library }
         }
