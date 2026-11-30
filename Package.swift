@@ -9,7 +9,7 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "Minpod",
-            dependencies: ["MinpodKit"],
+            dependencies: ["MinpodKit", "MinpodUI"],
             path: "Sources/Minpod"
         ),
         .executableTarget(
@@ -21,10 +21,20 @@ let package = Package(
             name: "MinpodKit",
             path: "Sources/MinpodKit"
         ),
+        .target(
+            name: "MinpodUI",
+            dependencies: ["MinpodKit"],
+            path: "Sources/MinpodUI"
+        ),
         .testTarget(
             name: "MinpodKitTests",
             dependencies: ["MinpodKit"],
             path: "Tests/MinpodKitTests"
+        ),
+        .testTarget(
+            name: "MinpodUITests",
+            dependencies: ["MinpodUI"],
+            path: "Tests/MinpodUITests"
         ),
     ]
 )

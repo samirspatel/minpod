@@ -2,6 +2,7 @@ import Foundation
 
 public struct SyncResult: Sendable {
     public var added: [String]          // titles successfully added
+    public var addedTrackIds: [UInt32]  // ids of those songs, same order as `added`
     public var skipped: [(String, String)] // (file, reason)
 }
 
@@ -48,6 +49,7 @@ public struct SyncEngine {
 
         var nextId = db.nextTrackId
         var added: [String] = []
+        var addedTrackIds: [UInt32] = []
         var skipped: [(String, String)] = []
         var copiedFiles: [URL] = [] // for rollback on failure
         var tempFiles: [URL] = []   // converted files to clean up
@@ -93,14 +95,15 @@ public struct SyncEngine {
                 try db.insertTrack(id: nextId, dbid: dbid, meta: meta, ipodPath: ipodPath, artworkSize: artSize)
                 if let art = meta.artworkData { artItems.append((dbid, art)) }
                 seenKeys.insert(key)
-                nextId += 1
                 added.append(meta.title)
+                addedTrackIds.append(nextId)
+                nextId += 1
             } catch {
                 skipped.append((input.lastPathComponent, error.localizedDescription))
             }
         }
 
-        guard !added.isEmpty else { return SyncResult(added: added, skipped: skipped) }
+        guard !added.isEmpty else { return SyncResult(added: added, addedTrackIds: addedTrackIds, skipped: skipped) }
 
         // Write album art (best-effort: failure shouldn't block the music sync).
         if !artItems.isEmpty {
@@ -126,7 +129,7 @@ public struct SyncEngine {
             for url in copiedFiles { try? fm.removeItem(at: url) }
             throw error
         }
-        return SyncResult(added: added, skipped: skipped)
+        return SyncResult(added: added, addedTrackIds: addedTrackIds, skipped: skipped)
     }
 
     /// Remove tracks from the iPod: drop them from the database and every
@@ -213,12 +216,14 @@ public struct SyncEngine {
         for t in db.tracks where trackIds.contains(t.id) {
             let srcURL = fileURL(forIPodPath: t.ipodPath)
             guard fm.fileExists(atPath: srcURL.path) else { continue }
-            let ext = srcURL.pathExtension
-            let base = Self.sanitizeFilename(t.artist.isEmpty ? t.title : "\(t.artist) - \(t.title)")
-            var destURL = dir.appendingPathComponent(base).appendingPathExtension(ext)
+            let named = TrackExport.fileName(for: t)
+            var destURL = dir.appendingPathComponent(named)
             var i = 1
             while fm.fileExists(atPath: destURL.path) {
-                destURL = dir.appendingPathComponent("\(base) (\(i))").appendingPathExtension(ext)
+                let stem = (named as NSString).deletingPathExtension
+                let ext = (named as NSString).pathExtension
+                let next = "\(stem) (\(i))"
+                destURL = dir.appendingPathComponent(ext.isEmpty ? next : "\(next).\(ext)")
                 i += 1
             }
             try fm.copyItem(at: srcURL, to: destURL)
@@ -227,11 +232,7 @@ public struct SyncEngine {
         return n
     }
 
-    static func sanitizeFilename(_ s: String) -> String {
-        let cleaned = s.components(separatedBy: CharacterSet(charactersIn: "/:\\?%*|\"<>")).joined(separator: "_")
-        let trimmed = cleaned.trimmingCharacters(in: .whitespaces)
-        return trimmed.isEmpty ? "Untitled" : String(trimmed.prefix(180))
-    }
+    static func sanitizeFilename(_ s: String) -> String { TrackExport.sanitize(s) }
 
     // MARK: Playlists
 
@@ -253,6 +254,7 @@ public struct SyncEngine {
     public func renamePlaylist(id: UInt64, name: String) throws { try mutate { $0.renamePlaylist(id: id, name: name) } }
     public func deletePlaylist(id: UInt64) throws { try mutate { $0.deletePlaylist(id: id) } }
     public func addToPlaylist(id: UInt64, trackIds: [UInt32]) throws { try mutate { $0.addToPlaylist(id: id, trackIds: trackIds) } }
+    public func removeFromPlaylist(id: UInt64, trackIds: [UInt32]) throws { try mutate { $0.removeFromPlaylist(id: id, trackIds: trackIds) } }
 
     /// Edit a track's metadata / rating and write the database.
     public func editTrack(id: UInt32, title: String?, artist: String?, album: String?,

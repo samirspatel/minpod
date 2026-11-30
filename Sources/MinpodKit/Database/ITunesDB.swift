@@ -138,6 +138,12 @@ public final class ITunesDB {
         public let id: UInt64
         public let name: String
         public let trackIds: [UInt32]
+
+        public init(id: UInt64, name: String, trackIds: [UInt32]) {
+            self.id = id
+            self.name = name
+            self.trackIds = trackIds
+        }
     }
 
     /// The mhlp list headers that hold playlists (datasets that contain a
@@ -220,6 +226,16 @@ public final class ITunesDB {
             for tid in trackIds where !existing.contains(tid) {
                 mhyp.children.append(TrackBuilder.makePlaylistItem(template: template, trackId: tid))
             }
+            mhyp.setU32(at: 0x10, UInt32(mhyp.children.filter { $0.magic == "mhip" }.count))
+        }
+    }
+
+    /// Drop tracks from a user playlist. The songs stay in the library.
+    public func removeFromPlaylist(id: UInt64, trackIds: [UInt32]) {
+        let drop = Set(trackIds)
+        guard !drop.isEmpty else { return }
+        forEachPlaylist(id: id) { mhyp in
+            mhyp.children.removeAll { $0.magic == "mhip" && drop.contains($0.u32(at: 0x18)) }
             mhyp.setU32(at: 0x10, UInt32(mhyp.children.filter { $0.magic == "mhip" }.count))
         }
     }

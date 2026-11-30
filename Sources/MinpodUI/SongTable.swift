@@ -1,0 +1,987 @@
+import AppKit
+import SwiftUI
+import MinpodKit
+
+/// Song list that drags files out to the Finder and accepts files dropped onto it.
+public struct SongTable: NSViewRepresentable {
+    public var tracks: [Track]
+    public var selection: Binding<Set<UInt32>>
+    public var sortKey: String?
+    public var sortAscending: Bool
+    public var nowPlaying: UInt32?
+    public var enabled: Bool
+    public var emptyMessage: String
+    public var playlists: [ITunesDB.PlaylistInfo]
+    public var fileURL: (Track) -> URL?
+    public var onSort: (String, Bool) -> Void
+    public var onImportFiles: ([URL]) -> Void
+    public var onRate: (UInt32, Int) -> Void
+    public var onGetInfo: (Track) -> Void
+    public var inPlaylist: Bool
+    public var onRemove: (Set<UInt32>) -> Void
+    public var onDeleteFromDevice: (Set<UInt32>) -> Void
+    public var onExport: (Set<UInt32>) -> Void
+    public var onReencode: (Set<UInt32>) -> Void
+    public var onArtwork: (UInt32) -> Void
+    public var onAddToPlaylist: (UInt64, [UInt32]) -> Void
+    public var onNewPlaylist: ([UInt32]) -> Void
+    public var onPlay: (Track) -> Void
+    public var onToggle: () -> Void
+    public var unchecked: Binding<Set<UInt32>>
+
+    public init(
+        tracks: [Track],
+        selection: Binding<Set<UInt32>>,
+        sortKey: String?,
+        sortAscending: Bool,
+        nowPlaying: UInt32?,
+        enabled: Bool,
+        emptyMessage: String,
+        playlists: [ITunesDB.PlaylistInfo],
+        fileURL: @escaping (Track) -> URL?,
+        onSort: @escaping (String, Bool) -> Void,
+        onImportFiles: @escaping ([URL]) -> Void,
+        onRate: @escaping (UInt32, Int) -> Void,
+        onGetInfo: @escaping (Track) -> Void,
+        inPlaylist: Bool,
+        onRemove: @escaping (Set<UInt32>) -> Void,
+        onDeleteFromDevice: @escaping (Set<UInt32>) -> Void,
+        onExport: @escaping (Set<UInt32>) -> Void,
+        onReencode: @escaping (Set<UInt32>) -> Void,
+        onArtwork: @escaping (UInt32) -> Void,
+        onAddToPlaylist: @escaping (UInt64, [UInt32]) -> Void,
+        onNewPlaylist: @escaping ([UInt32]) -> Void,
+        onPlay: @escaping (Track) -> Void,
+        onToggle: @escaping () -> Void,
+        unchecked: Binding<Set<UInt32>>
+    ) {
+        self.tracks = tracks
+        self.selection = selection
+        self.sortKey = sortKey
+        self.sortAscending = sortAscending
+        self.nowPlaying = nowPlaying
+        self.enabled = enabled
+        self.emptyMessage = emptyMessage
+        self.playlists = playlists
+        self.fileURL = fileURL
+        self.onSort = onSort
+        self.onImportFiles = onImportFiles
+        self.onRate = onRate
+        self.onGetInfo = onGetInfo
+        self.inPlaylist = inPlaylist
+        self.onRemove = onRemove
+        self.onDeleteFromDevice = onDeleteFromDevice
+        self.onExport = onExport
+        self.onReencode = onReencode
+        self.onArtwork = onArtwork
+        self.onAddToPlaylist = onAddToPlaylist
+        self.onNewPlaylist = onNewPlaylist
+        self.onPlay = onPlay
+        self.onToggle = onToggle
+        self.unchecked = unchecked
+    }
+
+    public func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    public func makeNSView(context: Context) -> NSScrollView {
+        let table = SongTableView()
+        table.style = .plain
+        table.selectionHighlightStyle = .none
+        table.allowsMultipleSelection = true
+        table.allowsEmptySelection = true
+        table.allowsColumnReordering = true
+        table.allowsColumnResizing = true
+        table.allowsColumnSelection = false
+        table.usesAlternatingRowBackgroundColors = false
+        table.backgroundColor = .white
+        table.gridStyleMask = []
+        table.intercellSpacing = NSSize(width: 2, height: 0)
+        table.rowHeight = 18
+        table.allowsTypeSelect = true
+        table.focusRingType = .none
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        table.autoresizingMask = [.width]
+        table.headerView = NSTableHeaderView()
+        table.setDraggingSourceOperationMask(.copy, forLocal: true)
+        table.setDraggingSourceOperationMask(.copy, forLocal: false)
+        table.registerForDraggedTypes([.fileURL, DragPasteboard.filenames, DragPasteboard.trackID])
+        table.draggingDestinationFeedbackStyle = .regular
+        table.dataSource = context.coordinator
+        table.delegate = context.coordinator
+        table.target = context.coordinator
+        table.doubleAction = #selector(Coordinator.doubleClicked(_:))
+        context.coordinator.table = table
+
+        let columns: [(String, String, CGFloat, NSTextAlignment)] = [
+            ("check", "", 24, .center),
+            ("title", "Name", 200, .left),
+            ("time", "Time", 52, .right),
+            ("artist", "Artist", 140, .left),
+            ("album", "Album", 150, .left),
+            ("genre", "Genre", 90, .left),
+            ("rating", "Rating", 78, .center),
+            ("plays", "Plays", 48, .right),
+        ]
+        for (key, title, width, align) in columns {
+            let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(key))
+            let header = iTunesHeaderCell()
+            header.stringValue = title
+            header.sortKey = key
+            header.alignment = align
+            col.headerCell = header
+            col.title = title
+            col.width = width
+            col.minWidth = key == "check" ? 22 : (key == "title" ? 120 : 48)
+            let flexible = key == "title" || key == "artist" || key == "album"
+            col.resizingMask = flexible ? [.autoresizingMask, .userResizingMask] : .userResizingMask
+            if key != "check" {
+                col.sortDescriptorPrototype = NSSortDescriptor(key: key, ascending: true)
+            }
+            table.addTableColumn(col)
+        }
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        if let header = table.headerView {
+            header.frame.size.height = 18
+        }
+
+        let scroll = SongScrollView()
+        scroll.drawsBackground = true
+        scroll.backgroundColor = .white
+        scroll.borderType = .noBorder
+        scroll.documentView = table
+        installAquaScrollers(scroll, horizontal: true)
+
+        let empty = EmptyMessageView(frame: scroll.bounds)
+        scroll.emptyMessage = empty
+        empty.autoresizingMask = [.width, .height]
+        scroll.addSubview(empty, positioned: .above, relativeTo: nil)
+        context.coordinator.empty = empty
+        return scroll
+    }
+
+    public func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let coord = context.coordinator
+        coord.parent = self
+        guard let table = coord.table else { return }
+        table.onToggle = { [weak coord] in coord?.parent.onToggle() }
+        table.onPlaySelection = { [weak coord] in
+            guard let coord else { return }
+            let ids = coord.selectedIDs()
+            if let track = coord.tracks.first(where: { ids.contains($0.id) }) ?? coord.tracks.first {
+                coord.parent.onPlay(track)
+            }
+        }
+        table.onGetInfo = { [weak coord] in
+            guard let coord, coord.selectedIDs().count == 1,
+                  let track = coord.tracks.first(where: { $0.id == coord.selectedIDs().first }) else { return }
+            coord.parent.onGetInfo(track)
+        }
+        table.onDelete = { [weak coord] in
+            guard let coord else { return }
+            let ids = coord.selectedIDs()
+            if !ids.isEmpty { coord.parent.onRemove(ids) }
+        }
+        table.onDeleteFromDevice = { [weak coord] in
+            guard let coord else { return }
+            let ids = coord.selectedIDs()
+            if !ids.isEmpty { coord.parent.onDeleteFromDevice(ids) }
+        }
+
+        let uncheckedNow = unchecked.wrappedValue
+        let changed = coord.tracks != tracks || coord.nowPlaying != nowPlaying || coord.shownUnchecked != uncheckedNow
+        coord.tracks = tracks
+        coord.nowPlaying = nowPlaying
+        coord.shownUnchecked = uncheckedNow
+        coord.enabled = enabled
+        emptyMessageUpdate(coord)
+        if changed { table.reloadData() }
+        coord.applySelection(selection.wrappedValue)
+        coord.applySort(key: sortKey, ascending: sortAscending, table: table)
+        coord.empty?.frame = scroll.bounds
+    }
+
+    private func emptyMessageUpdate(_ coord: Coordinator) {
+        coord.empty?.text = tracks.isEmpty ? emptyMessage : ""
+    }
+
+    @MainActor
+    public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        var parent: SongTable
+        var tracks: [Track] = []
+        var nowPlaying: UInt32?
+        var shownUnchecked = Set<UInt32>()
+        var enabled = true
+        weak var table: SongTableView?
+        weak var empty: EmptyMessageView?
+        let promises = TrackPromiseDelegate()
+        private var applyingSelection = false
+        private var applyingSort = false
+        /// The table just changed its own selection. SwiftUI echoes that change
+        /// back through updateNSView; applying it again resets the keyboard
+        /// anchor and the next arrow key highlights a whole range.
+        private var selectionCameFromTable = false
+
+        init(parent: SongTable) { self.parent = parent }
+
+        func selectedIDs() -> Set<UInt32> {
+            guard let table else { return [] }
+            var ids = Set<UInt32>()
+            for row in table.selectedRowIndexes where tracks.indices.contains(row) {
+                ids.insert(tracks[row].id)
+            }
+            return ids
+        }
+
+        func applySelection(_ ids: Set<UInt32>) {
+            if selectionCameFromTable {
+                selectionCameFromTable = false
+                return
+            }
+            guard let table, !applyingSelection else { return }
+            if selectedIDs() == ids { return }
+            // Keyboard navigation owns the highlight while the list is focused.
+            // Pushing a stale SwiftUI selection back into the table turns the
+            // next arrow key into a range selection.
+            if table.window?.firstResponder === table, !selectedIDs().isEmpty {
+                return
+            }
+            applyingSelection = true
+            var indexes = IndexSet()
+            for (i, track) in tracks.enumerated() where ids.contains(track.id) {
+                indexes.insert(i)
+            }
+            table.selectRowIndexes(indexes, byExtendingSelection: false)
+            if let row = indexes.max() {
+                table.selectionAnchor = row
+            }
+            applyingSelection = false
+        }
+
+        func applySort(key: String?, ascending: Bool, table: NSTableView) {
+            let current = table.sortDescriptors.first
+            let same = current?.key == key && (key == nil || current?.ascending == ascending)
+            if same { return }
+            applyingSort = true
+            if let key {
+                table.sortDescriptors = [NSSortDescriptor(key: key, ascending: ascending)]
+            } else {
+                table.sortDescriptors = []
+            }
+            applyingSort = false
+        }
+
+        @objc func doubleClicked(_ sender: Any?) {
+            guard let table, table.clickedRow >= 0, tracks.indices.contains(table.clickedRow) else { return }
+            if table.clickedColumn >= 0,
+               table.tableColumns.indices.contains(table.clickedColumn),
+               table.tableColumns[table.clickedColumn].identifier.rawValue == "check" {
+                return
+            }
+            parent.onPlay(tracks[table.clickedRow])
+        }
+
+        func toggleCheck(row: Int) {
+            guard tracks.indices.contains(row), let table else { return }
+            if !table.selectedRowIndexes.contains(row) {
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            let id = tracks[row].id
+            let ids = selectedIDs()
+            var set = parent.unchecked.wrappedValue
+            if set.contains(id) {
+                set.subtract(ids)
+            } else {
+                set.formUnion(ids)
+            }
+            parent.unchecked.wrappedValue = set
+        }
+
+        public func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
+            guard tracks.indices.contains(row) else { return nil }
+            return tracks[row].title
+        }
+
+        public func numberOfRows(in tableView: NSTableView) -> Int { tracks.count }
+
+        public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            guard tracks.indices.contains(row), let key = tableColumn?.identifier.rawValue else { return nil }
+            let track = tracks[row]
+            let id = NSUserInterfaceItemIdentifier(key)
+            let dimmed = shownUnchecked.contains(track.id)
+            switch key {
+            case "check":
+                let cell = tableView.makeView(withIdentifier: id, owner: self) as? CheckCell ?? CheckCell()
+                cell.identifier = id
+                cell.checked = !dimmed
+                cell.onToggle = { [weak self] in self?.toggleCheck(row: row) }
+                return cell
+            case "rating":
+                let cell = tableView.makeView(withIdentifier: id, owner: self) as? RatingCell ?? RatingCell()
+                cell.identifier = id
+                cell.stars.rating = track.rating
+                cell.stars.onRate = { [weak self] value in
+                    self?.parent.onRate(track.id, value)
+                }
+                return cell
+            case "title":
+                let cell = tableView.makeView(withIdentifier: id, owner: self) as? NameCell ?? NameCell()
+                cell.identifier = id
+                cell.textField?.stringValue = track.title
+                cell.dimmed = dimmed
+                cell.setPlaying(track.id == nowPlaying)
+                return cell
+            default:
+                let cell = tableView.makeView(withIdentifier: id, owner: self) as? SongTextCell ?? SongTextCell(align: alignment(for: key))
+                cell.identifier = id
+                cell.dimmed = dimmed
+                cell.textField?.alignment = alignment(for: key)
+                cell.textField?.stringValue = text(for: track, key: key)
+                return cell
+            }
+        }
+
+        public func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+            let id = NSUserInterfaceItemIdentifier("songRow")
+            let view = tableView.makeView(withIdentifier: id, owner: self) as? SongRowView ?? SongRowView()
+            view.identifier = id
+            view.rowIndex = row
+            view.needsDisplay = true
+            return view
+        }
+
+        public func tableViewSelectionDidChange(_ notification: Notification) {
+            guard !applyingSelection else { return }
+            let ids = selectedIDs()
+            if ids != parent.selection.wrappedValue {
+                selectionCameFromTable = true
+                parent.selection.wrappedValue = ids
+            }
+        }
+
+        public func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+            guard !applyingSort, let desc = tableView.sortDescriptors.first, let key = desc.key else { return }
+            parent.onSort(key, desc.ascending)
+        }
+
+        public func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
+            guard tracks.indices.contains(row) else { return nil }
+            let track = tracks[row]
+            guard let url = parent.fileURL(track), FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return TrackPromise.make(track: track, sourceURL: url, delegate: promises)
+        }
+
+        public func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
+            session.draggingFormation = .pile
+            (tableView as? SongTableView)?.draggedTrackIDs = rowIndexes.compactMap { tracks.indices.contains($0) ? tracks[$0].id : nil }
+        }
+
+        public func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            (tableView as? SongTableView)?.draggedTrackIDs = []
+        }
+
+        public func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
+            guard enabled else { return [] }
+            let fallback = (info.draggingSource as? SongTableView)?.draggedTrackIDs ?? []
+            guard case .files = DropIntent.resolve(pasteboard: info.draggingPasteboard, fallbackTrackIDs: fallback) else { return [] }
+            tableView.setDropRow(-1, dropOperation: .on)
+            return .copy
+        }
+
+        public func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+            guard enabled else { return false }
+            let fallback = (info.draggingSource as? SongTableView)?.draggedTrackIDs ?? []
+            guard case .files(let urls) = DropIntent.resolve(pasteboard: info.draggingPasteboard, fallbackTrackIDs: fallback) else { return false }
+            parent.onImportFiles(urls)
+            return true
+        }
+
+        private func alignment(for key: String) -> NSTextAlignment {
+            switch key {
+            case "time", "plays": return .right
+            default: return .left
+            }
+        }
+
+        private func text(for track: Track, key: String) -> String {
+            switch key {
+            case "title": return track.title
+            case "time": return track.durationText
+            case "artist": return track.artist
+            case "album": return track.album
+            case "genre": return track.genre
+            case "plays": return track.playCount > 0 ? "\(track.playCount)" : ""
+            default: return ""
+            }
+        }
+    }
+}
+
+final class SongTableView: NSTableView {
+    var draggedTrackIDs: [UInt32] = []
+    var onToggle: (() -> Void)?
+    var onPlaySelection: (() -> Void)?
+    var onGetInfo: (() -> Void)?
+    var onDelete: (() -> Void)?
+    var onDeleteFromDevice: (() -> Void)?
+    /// Row the plain arrow keys move away from. Shift-arrow extends back to it.
+    var selectionAnchor = 0
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+        let flags = event.modifierFlags
+        if row >= 0, !flags.contains(.shift), !flags.contains(.command) {
+            selectionAnchor = row
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let chars = event.charactersIgnoringModifiers ?? ""
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 125 || event.keyCode == 126 {
+            moveSelection(down: event.keyCode == 125, extending: flags.contains(.shift))
+            return
+        }
+        if chars == " " && flags.isEmpty {
+            onToggle?()
+            return
+        }
+        if (chars == "\r" || chars == "\u{3}") && flags.isEmpty {
+            onPlaySelection?()
+            return
+        }
+        if flags.contains(.command) && chars.lowercased() == "i" {
+            onGetInfo?()
+            return
+        }
+        if event.keyCode == 51 || event.keyCode == 117 {
+            if event.modifierFlags.contains(.option) {
+                onDeleteFromDevice?()
+            } else {
+                onDelete?()
+            }
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    /// Up and down move the highlight by one row. Holding Shift grows the
+    /// selection from the row that was clicked, which is what iTunes does.
+    private func moveSelection(down: Bool, extending: Bool) {
+        let count = numberOfRows
+        guard count > 0 else { return }
+        if selectedRowIndexes.isEmpty {
+            let row = down ? 0 : count - 1
+            selectionAnchor = row
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            scrollRowToVisible(row)
+            return
+        }
+        if extending {
+            let edge = down ? (selectedRowIndexes.last ?? selectionAnchor) : (selectedRowIndexes.first ?? selectionAnchor)
+            let next = down ? min(count - 1, edge + 1) : max(0, edge - 1)
+            let lower = min(selectionAnchor, next)
+            let upper = max(selectionAnchor, next)
+            selectRowIndexes(IndexSet(integersIn: lower...upper), byExtendingSelection: false)
+            scrollRowToVisible(next)
+            return
+        }
+        let current = down ? (selectedRowIndexes.last ?? 0) : (selectedRowIndexes.first ?? 0)
+        let next = down ? min(count - 1, current + 1) : max(0, current - 1)
+        selectionAnchor = next
+        selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+        scrollRowToVisible(next)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+        guard row >= 0 else { return nil }
+        if !selectedRowIndexes.contains(row) {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        guard let coord = dataSource as? SongTable.Coordinator else { return nil }
+        return coord.makeMenu()
+    }
+}
+
+extension SongTable.Coordinator {
+    func makeMenu() -> NSMenu {
+        let ids = selectedIDs()
+        let menu = NSMenu()
+        let play = NSMenuItem(title: "Play", action: #selector(menuPlay), keyEquivalent: "")
+        play.target = self
+        play.isEnabled = !ids.isEmpty
+        menu.addItem(play)
+        let checkTitle = ids.contains(where: { !parent.unchecked.wrappedValue.contains($0) }) ? "Uncheck" : "Check"
+        let check = NSMenuItem(title: checkTitle, action: #selector(menuToggleCheck), keyEquivalent: "")
+        check.target = self
+        check.isEnabled = !ids.isEmpty
+        menu.addItem(check)
+        let info = NSMenuItem(title: "Get Info", action: #selector(menuGetInfo), keyEquivalent: "")
+        info.target = self
+        info.isEnabled = ids.count == 1
+        menu.addItem(info)
+        if ids.count == 1 {
+            let art = NSMenuItem(title: "Set Artwork…", action: #selector(menuArtwork), keyEquivalent: "")
+            art.target = self
+            menu.addItem(art)
+        }
+        menu.addItem(.separator())
+        let add = NSMenuItem(title: "Add to Playlist", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        let make = NSMenuItem(title: "New Playlist…", action: #selector(menuNewPlaylist), keyEquivalent: "")
+        make.target = self
+        sub.addItem(make)
+        if !parent.playlists.isEmpty { sub.addItem(.separator()) }
+        for pl in parent.playlists {
+            let item = NSMenuItem(title: pl.name, action: #selector(menuAddToPlaylist(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: pl.id)
+            sub.addItem(item)
+        }
+        add.submenu = sub
+        add.isEnabled = !ids.isEmpty
+        menu.addItem(add)
+        let export = NSMenuItem(title: "Copy to Folder…", action: #selector(menuExport), keyEquivalent: "")
+        export.target = self
+        export.isEnabled = !ids.isEmpty
+        menu.addItem(export)
+        let re = NSMenuItem(title: "Re-encode to 44.1 kHz", action: #selector(menuReencode), keyEquivalent: "")
+        re.target = self
+        re.isEnabled = !ids.isEmpty
+        menu.addItem(re)
+        menu.addItem(.separator())
+        if parent.inPlaylist {
+            let fromList = NSMenuItem(title: "Remove from Playlist", action: #selector(menuDelete), keyEquivalent: "")
+            fromList.target = self
+            fromList.isEnabled = !ids.isEmpty
+            menu.addItem(fromList)
+        }
+        let deleteTitle = parent.inPlaylist ? "Delete from iPod" : (ids.count > 1 ? "Delete \(ids.count) Songs" : "Delete")
+        let delete = NSMenuItem(title: deleteTitle, action: #selector(menuDeleteFromDevice), keyEquivalent: "")
+        delete.target = self
+        delete.isEnabled = !ids.isEmpty
+        menu.addItem(delete)
+        return menu
+    }
+
+    @objc func menuPlay() { table?.onPlaySelection?() }
+    @objc func menuToggleCheck() {
+        guard let row = table?.selectedRowIndexes.first else { return }
+        toggleCheck(row: row)
+    }
+    @objc func menuGetInfo() { table?.onGetInfo?() }
+    @objc func menuArtwork() {
+        guard let id = selectedIDs().first else { return }
+        parent.onArtwork(id)
+    }
+    @objc func menuNewPlaylist() { parent.onNewPlaylist(Array(selectedIDs())) }
+    @objc func menuAddToPlaylist(_ sender: NSMenuItem) {
+        guard let n = sender.representedObject as? NSNumber else { return }
+        parent.onAddToPlaylist(n.uint64Value, Array(selectedIDs()))
+    }
+    @objc func menuExport() { parent.onExport(selectedIDs()) }
+    @objc func menuReencode() { parent.onReencode(selectedIDs()) }
+    @objc func menuDelete() {
+        let ids = selectedIDs()
+        if !ids.isEmpty { parent.onRemove(ids) }
+    }
+    @objc func menuDeleteFromDevice() {
+        let ids = selectedIDs()
+        if !ids.isEmpty { parent.onDeleteFromDevice(ids) }
+    }
+}
+
+final class SongScrollView: NSScrollView {
+    weak var emptyMessage: EmptyMessageView?
+
+    override func tile() {
+        super.tile()
+        guard let emptyMessage else { return }
+        if emptyMessage.superview !== self {
+            addSubview(emptyMessage, positioned: .above, relativeTo: contentView)
+        }
+        emptyMessage.frame = contentView.frame
+    }
+
+    override func layout() {
+        super.layout()
+        guard let table = documentView as? NSTableView else { return }
+        let clip = contentView.bounds.width
+        guard clip > 1 else { return }
+        let spacing = table.intercellSpacing.width * CGFloat(max(table.tableColumns.count - 1, 0))
+        let sum = table.tableColumns.reduce(CGFloat(0)) { $0 + $1.width } + spacing
+        let width = table.numberOfRows == 0 ? clip : max(clip, sum)
+        if abs(table.frame.size.width - width) > 2 {
+            let origin = contentView.bounds.origin
+            table.frame.size.width = width
+            contentView.scroll(to: origin)
+            reflectScrolledClipView(contentView)
+        }
+        emptyMessage?.frame = contentView.frame
+    }
+}
+
+final class SongRowView: NSTableRowView {
+    var rowIndex = 0
+
+    override var interiorBackgroundStyle: NSView.BackgroundStyle {
+        isSelected ? .emphasized : .normal
+    }
+
+    private var liveRow: Int {
+        if let table = superview as? NSTableView {
+            let row = table.row(for: self)
+            if row >= 0 { return row }
+        }
+        return rowIndex
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        if isSelected {
+            iTunesTheme.songSelection.setFill()
+        } else if liveRow % 2 == 1 {
+            iTunesTheme.stripe.setFill()
+        } else {
+            NSColor.white.setFill()
+        }
+        bounds.fill()
+    }
+}
+
+final class CheckCell: NSView {
+    var checked = true { didSet { if checked != oldValue { needsDisplay = true } } }
+    var onToggle: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseDown(with event: NSEvent) {
+        onToggle?()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let box = NSRect(x: bounds.midX - 6, y: bounds.midY - 6, width: 12, height: 12)
+        NSColor.white.setFill()
+        let path = NSBezierPath(roundedRect: box, xRadius: 2, yRadius: 2)
+        path.fill()
+        NSColor(calibratedWhite: 0.45, alpha: 1).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        guard checked else { return }
+        let mark = NSBezierPath()
+        mark.move(to: NSPoint(x: box.minX + 2.4, y: box.midY - 0.4))
+        mark.line(to: NSPoint(x: box.minX + 5, y: box.minY + 2.6))
+        mark.line(to: NSPoint(x: box.maxX - 2.2, y: box.maxY - 2.4))
+        NSColor(calibratedRed: 0.12, green: 0.36, blue: 0.78, alpha: 1).setStroke()
+        mark.lineWidth = 1.7
+        mark.lineCapStyle = .round
+        mark.lineJoinStyle = .round
+        mark.stroke()
+    }
+}
+
+final class SpeakerMark: NSView {
+    var tint: NSColor = .darkGray { didSet { needsDisplay = true } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        tint.setFill()
+        tint.setStroke()
+        let mid = bounds.midY
+        NSBezierPath(rect: NSRect(x: 0.5, y: mid - 2, width: 3, height: 4)).fill()
+        let cone = NSBezierPath()
+        cone.move(to: NSPoint(x: 3.5, y: mid - 2.2))
+        cone.line(to: NSPoint(x: 7.2, y: mid - 4.6))
+        cone.line(to: NSPoint(x: 7.2, y: mid + 4.6))
+        cone.line(to: NSPoint(x: 3.5, y: mid + 2.2))
+        cone.close()
+        cone.fill()
+        let wave = NSBezierPath()
+        wave.appendArc(withCenter: NSPoint(x: 7.4, y: mid), radius: 3.4, startAngle: -55, endAngle: 55, clockwise: false)
+        wave.lineWidth = 0.9
+        wave.stroke()
+    }
+}
+
+final class NameCell: NSTableCellView {
+    private let speaker = SpeakerMark()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        speaker.translatesAutoresizingMaskIntoConstraints = false
+        let text = NSTextField(labelWithString: "")
+        text.translatesAutoresizingMaskIntoConstraints = false
+        text.font = iTunesTheme.text(11)
+        text.lineBreakMode = .byTruncatingTail
+        text.maximumNumberOfLines = 1
+        text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        addSubview(speaker)
+        addSubview(text)
+        textField = text
+        NSLayoutConstraint.activate([
+            speaker.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            speaker.centerYAnchor.constraint(equalTo: centerYAnchor),
+            speaker.widthAnchor.constraint(equalToConstant: 12),
+            speaker.heightAnchor.constraint(equalToConstant: 11),
+            text.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            text.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            text.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    var dimmed = false { didSet { applyColors() } }
+
+    func setPlaying(_ on: Bool) { speaker.isHidden = !on }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyColors() }
+    }
+
+    private func applyColors() {
+        let selected = backgroundStyle == .emphasized
+        textField?.textColor = selected ? .white : (dimmed ? NSColor(calibratedWhite: 0.55, alpha: 1) : NSColor(calibratedWhite: 0.08, alpha: 1))
+        speaker.tint = selected ? .white : NSColor(calibratedWhite: 0.15, alpha: 1)
+    }
+}
+
+final class iTunesHeaderCell: NSTableHeaderCell {
+    var sortKey = ""
+
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
+        NSGradient(colors: [iTunesTheme.headerTop, iTunesTheme.headerBottom])?.draw(in: cellFrame, angle: -90)
+        iTunesTheme.headerSeparator.setFill()
+        NSRect(x: cellFrame.maxX - 1, y: cellFrame.minY + 3, width: 1, height: cellFrame.height - 6).fill()
+        iTunesTheme.headerLine.setFill()
+        NSRect(x: cellFrame.minX, y: cellFrame.minY, width: cellFrame.width, height: 1).fill()
+
+        let active = isSortColumn(in: controlView)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: iTunesTheme.text(11),
+            .foregroundColor: NSColor(calibratedWhite: 0.15, alpha: 1)
+        ]
+        let title = stringValue as NSString
+        let size = title.size(withAttributes: attrs)
+        var rect = cellFrame.insetBy(dx: 6, dy: 0)
+        if active { rect.size.width -= 12 }
+        rect.origin.y = cellFrame.midY - size.height / 2
+        rect.size.height = size.height
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment
+        paragraph.lineBreakMode = .byTruncatingTail
+        var drawing = attrs
+        drawing[.paragraphStyle] = paragraph
+        title.draw(in: rect, withAttributes: drawing)
+
+        if active, let header = controlView as? NSTableHeaderView,
+           let desc = header.tableView?.sortDescriptors.first {
+            drawTriangle(in: cellFrame, ascending: desc.ascending)
+        }
+    }
+
+    private func isSortColumn(in controlView: NSView) -> Bool {
+        guard let header = controlView as? NSTableHeaderView,
+              let key = header.tableView?.sortDescriptors.first?.key else { return false }
+        return key == sortKey
+    }
+
+    private func drawTriangle(in cellFrame: NSRect, ascending: Bool) {
+        let x = cellFrame.maxX - 12
+        let y = cellFrame.midY
+        let path = NSBezierPath()
+        if ascending {
+            path.move(to: NSPoint(x: x, y: y - 3))
+            path.line(to: NSPoint(x: x + 7, y: y - 3))
+            path.line(to: NSPoint(x: x + 3.5, y: y + 3))
+        } else {
+            path.move(to: NSPoint(x: x, y: y + 3))
+            path.line(to: NSPoint(x: x + 7, y: y + 3))
+            path.line(to: NSPoint(x: x + 3.5, y: y - 3))
+        }
+        path.close()
+        NSColor(calibratedWhite: 0.25, alpha: 1).setFill()
+        path.fill()
+    }
+}
+
+final class SongTextCell: NSTableCellView {
+    init(align: NSTextAlignment) {
+        super.init(frame: .zero)
+        let text = NSTextField(labelWithString: "")
+        text.translatesAutoresizingMaskIntoConstraints = false
+        text.font = iTunesTheme.text(11)
+        text.alignment = align
+        text.lineBreakMode = .byTruncatingTail
+        text.maximumNumberOfLines = 1
+        text.textColor = NSColor(calibratedWhite: 0.08, alpha: 1)
+        text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        addSubview(text)
+        textField = text
+        NSLayoutConstraint.activate([
+            text.leadingAnchor.constraint(equalTo: leadingAnchor, constant: align == .right ? 2 : 6),
+            text.trailingAnchor.constraint(equalTo: trailingAnchor, constant: align == .right ? -8 : -4),
+            text.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    var dimmed = false { didSet { applyColors() } }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyColors() }
+    }
+
+    private func applyColors() {
+        if backgroundStyle == .emphasized {
+            textField?.textColor = .white
+        } else if dimmed {
+            textField?.textColor = NSColor(calibratedWhite: 0.55, alpha: 1)
+        } else {
+            textField?.textColor = NSColor(calibratedWhite: 0.08, alpha: 1)
+        }
+    }
+}
+
+final class SpeakerCell: NSTableCellView {
+    private let speaker = NSImageView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        let image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Playing")
+        image?.isTemplate = true
+        speaker.image = image
+        speaker.translatesAutoresizingMaskIntoConstraints = false
+        speaker.imageScaling = .scaleProportionallyDown
+        addSubview(speaker)
+        NSLayoutConstraint.activate([
+            speaker.centerXAnchor.constraint(equalTo: centerXAnchor),
+            speaker.centerYAnchor.constraint(equalTo: centerYAnchor),
+            speaker.widthAnchor.constraint(equalToConstant: 11),
+            speaker.heightAnchor.constraint(equalToConstant: 11)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setPlaying(_ on: Bool) { speaker.isHidden = !on }
+}
+
+final class RatingCell: NSTableCellView {
+    let stars = StarRatingView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        stars.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stars)
+        NSLayoutConstraint.activate([
+            stars.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            stars.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            stars.topAnchor.constraint(equalTo: topAnchor),
+            stars.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { stars.emphasized = backgroundStyle == .emphasized }
+    }
+}
+
+final class StarRatingView: NSView {
+    var rating = 0 { didSet { needsDisplay = true } }
+    var emphasized = false { didSet { needsDisplay = true } }
+    var onRate: ((Int) -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let slots = 5
+        let side = min(bounds.height - 4, bounds.width / CGFloat(slots))
+        let color: NSColor = emphasized ? .white : iTunesTheme.starOn
+        let off: NSColor = emphasized ? NSColor.white.withAlphaComponent(0.45) : iTunesTheme.starOff
+        for i in 0..<slots {
+            let rect = NSRect(x: CGFloat(i) * (bounds.width / CGFloat(slots)) + 1,
+                              y: (bounds.height - side) / 2,
+                              width: side - 2,
+                              height: side)
+            drawStar(in: rect, filled: i < rating, color: i < rating ? color : off)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let x = convert(event.locationInWindow, from: nil).x
+        let slot = bounds.width / 5
+        var n = Int(x / slot) + 1
+        n = min(5, max(1, n))
+        if n == rating { n = 0 }
+        onRate?(n)
+        if let table = enclosingScrollView?.documentView as? NSTableView {
+            let row = table.row(for: self)
+            if row >= 0 {
+                let extend = event.modifierFlags.contains(.command)
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: extend)
+            }
+        }
+    }
+
+    private func drawStar(in rect: NSRect, filled: Bool, color: NSColor) {
+        let path = NSBezierPath()
+        let c = NSPoint(x: rect.midX, y: rect.midY)
+        let r = min(rect.width, rect.height) / 2
+        let inner = r * 0.42
+        for i in 0..<10 {
+            let angle = -CGFloat.pi / 2 + CGFloat(i) * .pi / 5
+            let radius = i.isMultiple(of: 2) ? r : inner
+            let p = NSPoint(x: c.x + cos(angle) * radius, y: c.y + sin(angle) * radius)
+            if i == 0 { path.move(to: p) } else { path.line(to: p) }
+        }
+        path.close()
+        if filled {
+            color.setFill()
+            path.fill()
+        } else {
+            color.setStroke()
+            path.lineWidth = 0.7
+            path.stroke()
+        }
+    }
+}
+
+final class EmptyMessageView: NSView {
+    var text = "" { didSet { needsDisplay = true; isHidden = text.isEmpty } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !text.isEmpty else { return }
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineSpacing = 3
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: iTunesTheme.text(13),
+            .foregroundColor: NSColor(calibratedWhite: 0.35, alpha: 1),
+            .paragraphStyle: style
+        ]
+        let size = (text as NSString).size(withAttributes: attrs)
+        let rect = NSRect(x: 40, y: bounds.midY - size.height / 2 - 20, width: bounds.width - 80, height: size.height + 8)
+        (text as NSString).draw(in: rect, withAttributes: attrs)
+    }
+}

@@ -1,241 +1,243 @@
 import SwiftUI
 import MinpodKit
+import MinpodUI
 
-enum SidebarItem: Hashable {
-    case library
-    case playlist(UInt64)
-}
-
-enum NameSheet: Identifiable {
-    case create
-    case createWith([UInt32])
-    case rename(UInt64, String)
+private enum PendingDelete: Identifiable {
+    case library(Set<UInt32>)
+    case playlist(UInt64, Set<UInt32>)
     var id: String {
         switch self {
-        case .create: return "create"
-        case .createWith: return "createWith"
-        case .rename(let id, _): return "rename-\(id)"
+        case .library(let ids): return "lib-\(ids.sorted().map(String.init).joined(separator: ","))"
+        case .playlist(let pid, let ids): return "pl-\(pid)-\(ids.count)"
         }
     }
 }
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
-    @State private var isDropTargeted = false
     @State private var search = ""
-    @State private var selection = Set<Track.ID>()
-    @State private var confirmRemove = false
+    @State private var selection = Set<UInt32>()
+    @State private var source: SourceItem = .library
+    @State private var sortKey: String?
+    @State private var sortAscending = true
+    @State private var unchecked = Set<UInt32>()
+    @State private var pendingDelete: PendingDelete?
+    @State private var playlistPendingDelete: UInt64?
     @State private var editingTrack: Track?
-    @State private var sidebarSelection: SidebarItem? = .library
     @State private var nameSheet: NameSheet?
 
-    private var selectedTrack: Track? {
-        selection.count == 1 ? model.tracks.first { $0.id == selection.first } : nil
+    private var playlistTracks: [Track] {
+        guard case .playlist(let id) = source,
+              let pl = model.playlists.first(where: { $0.id == id }) else { return model.tracks }
+        let byId = Dictionary(model.tracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return pl.trackIds.compactMap { byId[$0] }
     }
 
-    private var currentPlaylist: ITunesDB.PlaylistInfo? {
-        if case .playlist(let id) = sidebarSelection { return model.playlists.first { $0.id == id } }
-        return nil
-    }
-
-    /// Tracks for the selected sidebar item, then filtered by search.
-    private var filteredTracks: [Track] {
-        var base = model.tracks
-        if let pl = currentPlaylist {
-            let byId = Dictionary(model.tracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            base = pl.trackIds.compactMap { byId[$0] }
-        }
-        guard !search.isEmpty else { return base }
+    private var filtered: [Track] {
+        guard !search.isEmpty else { return playlistTracks }
         let q = search.lowercased()
-        return base.filter {
-            $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q) || $0.album.lowercased().contains(q)
+        return playlistTracks.filter {
+            $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q)
+                || $0.album.lowercased().contains(q) || $0.genre.lowercased().contains(q)
         }
+    }
+
+    private var displayed: [Track] {
+        SongSort.apply(filtered, key: sortKey, ascending: sortAscending)
+    }
+
+    private var summary: String {
+        let selected = displayed.filter { selection.contains($0.id) }
+        if !selected.isEmpty {
+            return LibrarySummary.selectionLine(selected: selected, total: displayed.count)
+        }
+        return LibrarySummary.libraryLine(tracks: displayed)
+    }
+
+    private var emptyMessage: String {
+        if model.device == nil {
+            return "Connect an iPod to begin.\nEnable disk use, then drag songs onto the list."
+        }
+        if model.isBusy && model.tracks.isEmpty { return "Reading library…" }
+        if !search.isEmpty && displayed.isEmpty { return "No songs match your search." }
+        if case .playlist = source, displayed.isEmpty {
+            return "This playlist is empty.\nDrag songs here."
+        }
+        if displayed.isEmpty { return "No songs.\nDrag songs here to add them." }
+        return ""
+    }
+
+    private var nowTrack: Track? {
+        guard let id = model.nowPlaying else { return nil }
+        return model.tracks.first { $0.id == id }
+    }
+
+    private var capacity: (audio: Int64, other: Int64, free: Int64) {
+        let audio = model.tracks.reduce(Int64(0)) { $0 + Int64($1.sizeBytes) }
+        let used = max(0, model.volumeTotal - model.volumeFree)
+        let barAudio = min(audio, used)
+        let other = max(0, used - barAudio)
+        return (barAudio, other, max(0, model.volumeFree))
     }
 
     var body: some View {
-        NavigationSplitView {
-            sidebar
-        } detail: {
-            detail
+        LibraryScreen(
+            deviceName: model.device?.displayName,
+            source: $source,
+            selection: $selection,
+            search: $search,
+            playlists: model.playlists,
+            tracks: displayed,
+            sortKey: sortKey,
+            sortAscending: sortAscending,
+            nowPlaying: model.nowPlaying,
+            isPlaying: model.isPlaying,
+            progress: model.playDuration > 0 ? model.playhead / model.playDuration : 0,
+            elapsed: clock(model.playhead),
+            remaining: model.playDuration > 0 ? "-\(clock(max(0, model.playDuration - model.playhead)))" : "-0:00",
+            nowTitle: nowTrack?.title ?? model.device?.displayName ?? "Minpod",
+            nowArtist: nowTrack?.artist ?? (model.device == nil ? "No iPod connected" : " "),
+            summary: summary,
+            notice: model.notice,
+            isBusy: model.isBusy,
+            interactionsEnabled: model.device != nil && !model.isBusy,
+            audioBytes: capacity.audio,
+            otherBytes: capacity.other,
+            freeBytes: capacity.free,
+            showCapacity: model.device != nil && model.volumeTotal > 0,
+            emptyMessage: emptyMessage,
+            fileURL: { model.fileURL(for: $0) },
+            onSort: { key, ascending in
+                sortKey = key
+                sortAscending = ascending
+            },
+            onImportFiles: { urls, playlistID in model.handleDrop(urls: urls, playlistID: playlistID) },
+            onAddTracks: { id, trackIDs in model.addToPlaylist(id: id, trackIds: trackIDs) },
+            onRate: { id, rating in model.setRating(id: id, rating: rating) },
+            onGetInfo: { editingTrack = $0 },
+            onRemoveFromLibrary: { pendingDelete = .library($0) },
+            onRemoveFromPlaylist: { pendingDelete = .playlist($0, $1) },
+            onExport: { model.exportSelected(ids: $0) },
+            onReencode: { model.reencode(ids: $0) },
+            onArtwork: { model.chooseAndSetArtwork(id: $0) },
+            onNewPlaylistWith: { nameSheet = .createWith($0) },
+            onRenamePlaylist: { id in
+                if let pl = model.playlists.first(where: { $0.id == id }) {
+                    nameSheet = .rename(id, pl.name)
+                }
+            },
+            onDeletePlaylist: { playlistPendingDelete = $0 },
+            onPlay: { track in
+                var queue = displayed.filter { !unchecked.contains($0.id) }
+                if queue.isEmpty || unchecked.contains(track.id) { queue = [track] }
+                model.play(track: track, queue: queue)
+            },
+            onToggle: {
+                let queue = displayed.filter { !unchecked.contains($0.id) }
+                model.togglePlayback(queue: queue.isEmpty ? displayed : queue, selected: selection)
+            },
+            onPrevious: { model.previousTrack() },
+            onNext: { model.nextTrack() },
+            onSeek: { model.seek(to: $0) },
+            onEject: { model.eject() },
+            onNewPlaylist: { nameSheet = .create },
+            volume: model.playbackVolume,
+            onVolume: { model.setPlaybackVolume($0) },
+            unchecked: $unchecked
+        )
+        .frame(minWidth: 920, minHeight: 540)
+        .onChange(of: source) { _, _ in selection = [] }
+        .onChange(of: model.playlists.map(\.id)) { _, ids in
+            if case .playlist(let id) = source, !ids.contains(id) { source = .library }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .minpodGetInfo)) { _ in openInfo() }
+        .onReceive(NotificationCenter.default.publisher(for: .minpodNewPlaylist)) { _ in
+            if model.device != nil { nameSheet = .create }
         }
         .sheet(item: $nameSheet) { kind in nameSheetView(kind) }
-    }
-
-    // MARK: sidebar
-
-    private var sidebar: some View {
-        List(selection: $sidebarSelection) {
-            Label("Library", systemImage: "music.note").tag(SidebarItem.library)
-            if !model.playlists.isEmpty {
-                Section("Playlists") {
-                    ForEach(model.playlists) { pl in
-                        Label(pl.name, systemImage: "music.note.list")
-                            .tag(SidebarItem.playlist(pl.id))
-                            .contextMenu {
-                                Button("Rename…") { nameSheet = .rename(pl.id, pl.name) }
-                                Button("Delete Playlist", role: .destructive) { model.deletePlaylist(id: pl.id) }
-                            }
-                    }
-                }
-            }
-        }
-        .frame(minWidth: 170)
-        .safeAreaInset(edge: .bottom) {
-            Button {
-                nameSheet = .create
-            } label: {
-                Label("New Playlist", systemImage: "plus").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderless)
-            .padding(8)
-            .disabled(model.device == nil || model.isBusy)
-        }
-    }
-
-    // MARK: detail
-
-    private var detail: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            if model.device == nil {
-                emptyState
-            } else {
-                trackList
-            }
-            Divider()
-            statusBar
-        }
-        .dropDestination(for: URL.self) { urls, _ in
-            model.handleDrop(urls: urls)
-            return true
-        } isTargeted: { targeted in
-            isDropTargeted = targeted && model.device != nil
-        }
-        .overlay { if isDropTargeted { dropOverlay } }
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "ipod")
-                .font(.system(size: 22))
-                .foregroundStyle(model.device == nil ? .secondary : .primary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(currentPlaylist?.name ?? model.device?.displayName ?? "Minpod")
-                    .font(.headline)
-                if model.device != nil {
-                    Text("\(filteredTracks.count) songs\(model.capacity.isEmpty ? "" : " · \(model.capacity)")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-            if model.device != nil {
-                TextField("Search", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 160)
-            }
-            if model.isBusy { ProgressView().controlSize(.small) }
-            if model.device != nil {
-                Button { editingTrack = selectedTrack } label: { Label("Edit", systemImage: "pencil") }
-                    .help("Edit the selected song's info")
-                    .disabled(model.isBusy || selectedTrack == nil)
-                Button(role: .destructive) { confirmRemove = true } label: { Label("Remove", systemImage: "trash") }
-                    .help("Remove the selected song(s) from the iPod")
-                    .disabled(model.isBusy || selection.isEmpty)
-                Button { model.eject() } label: { Label("Eject", systemImage: "eject.fill") }
-                    .help("Eject the iPod (required before unplugging)")
-                    .disabled(model.isBusy)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 12) {
-            Spacer()
-            Image(systemName: "cable.connector").font(.system(size: 44)).foregroundStyle(.secondary)
-            Text("Connect an iPod to begin").font(.title3)
-            Text("Plug in your iPod and enable disk use. Minpod detects it automatically, then drag audio files or folders onto the window to add them.")
-                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 380)
-            Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var trackList: some View {
-        Table(filteredTracks, selection: $selection) {
-            TableColumn("Title", value: \.title)
-            TableColumn("Artist", value: \.artist)
-            TableColumn("Album", value: \.album)
-            TableColumn("★") { t in
-                Text(t.rating > 0 ? String(repeating: "★", count: t.rating) : "").foregroundStyle(.yellow)
-            }.width(60)
-            TableColumn("Plays") { Text($0.playCount > 0 ? "\($0.playCount)" : "").monospacedDigit() }.width(44)
-            TableColumn("Time") { Text($0.durationText).monospacedDigit() }.width(52)
-        }
-        .contextMenu(forSelectionType: Track.ID.self) { ids in
-            if ids.count == 1, let t = model.tracks.first(where: { $0.id == ids.first }) {
-                Button("Edit…") { editingTrack = t }
-                Button("Set Artwork…") { model.chooseAndSetArtwork(id: t.id) }
-            }
-            if !ids.isEmpty {
-                Menu("Add to Playlist") {
-                    Button("New Playlist…") { nameSheet = .createWith(Array(ids)) }
-                    if !model.playlists.isEmpty { Divider() }
-                    ForEach(model.playlists) { pl in
-                        Button(pl.name) { model.addToPlaylist(id: pl.id, trackIds: Array(ids)) }
-                    }
-                }
-                Button("Export to…") { model.exportSelected(ids: ids) }
-                Button("Re-encode to 44.1 kHz") { model.reencode(ids: ids) }
-                Divider()
-                Button("Remove \(ids.count) Song\(ids.count == 1 ? "" : "s") from iPod", role: .destructive) {
-                    selection = ids; confirmRemove = true
-                }
-            }
-        }
-        .onDeleteCommand { if !selection.isEmpty { confirmRemove = true } }
         .sheet(item: $editingTrack) { track in
             EditTrackSheet(track: track) { title, artist, album, genre, rating in
                 model.editTrack(id: track.id, title: title, artist: artist, album: album, genre: genre, rating: rating)
             }
         }
-        .confirmationDialog(removePrompt, isPresented: $confirmRemove, titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { model.remove(ids: selection); selection = [] }
+        .alert("Delete this playlist?", isPresented: Binding(
+            get: { playlistPendingDelete != nil },
+            set: { if !$0 { playlistPendingDelete = nil } }
+        )) {
+            Button("Delete", role: .destructive) {
+                if let id = playlistPendingDelete { model.deletePlaylist(id: id) }
+                playlistPendingDelete = nil
+            }
+            Button("Cancel", role: .cancel) { playlistPendingDelete = nil }
+        } message: {
+            Text("The songs stay in the library.")
+        }
+        .confirmationDialog(deleteTitle, isPresented: deletePresented, titleVisibility: .visible) {
+            Button(deleteButton, role: .destructive) { performDelete() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The song\(selection.count == 1 ? "" : "s") and \(selection.count == 1 ? "its" : "their") file\(selection.count == 1 ? "" : "s") will be deleted from the iPod.")
+            Text(deleteMessage)
         }
     }
 
-    private var removePrompt: String { "Remove \(selection.count) song\(selection.count == 1 ? "" : "s")?" }
-
-    private var dropOverlay: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(style: StrokeStyle(lineWidth: 3, dash: [10]))
-                .foregroundStyle(.tint).padding(8)
-            VStack(spacing: 8) {
-                Image(systemName: "square.and.arrow.down").font(.system(size: 40))
-                Text("Drop to add to \(model.device?.displayName ?? "iPod")").font(.title3.weight(.medium))
-            }
-            .foregroundStyle(.tint)
-        }
-        .background(.ultraThinMaterial.opacity(0.6))
-        .allowsHitTesting(false)
+    private var deletePresented: Binding<Bool> {
+        Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
     }
 
-    private var statusBar: some View {
-        HStack {
-            Text(model.status).font(.caption).foregroundStyle(.secondary)
-            Spacer()
-            if model.device != nil {
-                Text("Drag audio files or folders here to add").font(.caption).foregroundStyle(.tertiary)
-            }
+    private var deleteTitle: String {
+        switch pendingDelete {
+        case .library(let ids):
+            return "Delete \(ids.count) song\(ids.count == 1 ? "" : "s") from the iPod?"
+        case .playlist(_, let ids):
+            return "Remove \(ids.count) song\(ids.count == 1 ? "" : "s") from this playlist?"
+        case nil:
+            return ""
         }
-        .padding(.horizontal, 14).padding(.vertical, 6)
+    }
+
+    private var deleteButton: String {
+        switch pendingDelete {
+        case .playlist: return "Remove"
+        default: return "Delete"
+        }
+    }
+
+    private var deleteMessage: String {
+        switch pendingDelete {
+        case .library:
+            return "The song files will be deleted from the iPod. Click Eject when you're done."
+        case .playlist:
+            return "The songs stay in the library. Hold Option and press Delete to delete them from the iPod."
+        case nil:
+            return ""
+        }
+    }
+
+    private func performDelete() {
+        switch pendingDelete {
+        case .library(let ids):
+            model.remove(ids: ids)
+        case .playlist(let pid, let ids):
+            model.removeFromPlaylist(id: pid, trackIds: Array(ids))
+        case nil:
+            break
+        }
+        selection = []
+        pendingDelete = nil
+    }
+
+    private func openInfo() {
+        guard selection.count == 1, let track = model.tracks.first(where: { $0.id == selection.first }) else { return }
+        editingTrack = track
+    }
+
+    private func clock(_ t: TimeInterval) -> String {
+        let s = max(0, Int(t.rounded()))
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let sec = s % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, sec) }
+        return String(format: "%d:%02d", m, sec)
     }
 
     @ViewBuilder
@@ -247,6 +249,19 @@ struct ContentView: View {
             NameSheetView(title: "New Playlist", initial: "") { model.createPlaylist(name: $0, withTracks: ids) }
         case .rename(let id, let current):
             NameSheetView(title: "Rename Playlist", initial: current) { model.renamePlaylist(id: id, name: $0) }
+        }
+    }
+}
+
+enum NameSheet: Identifiable {
+    case create
+    case createWith([UInt32])
+    case rename(UInt64, String)
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .createWith: return "createWith"
+        case .rename(let id, _): return "rename-\(id)"
         }
     }
 }

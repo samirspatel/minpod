@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVFoundation
 import UniformTypeIdentifiers
 import MinpodKit
 
@@ -11,11 +12,25 @@ final class AppModel: ObservableObject {
     @Published var isBusy = false
     @Published var capacity: String = ""
     @Published var fractionUsed: Double = 0
+    @Published var volumeTotal: Int64 = 0
+    @Published var volumeFree: Int64 = 0
     @Published var playlists: [ITunesDB.PlaylistInfo] = []
+    @Published var notice: String = ""
+    @Published var nowPlaying: UInt32?
+    @Published var isPlaying = false
+    @Published var playhead: TimeInterval = 0
+    @Published var playDuration: TimeInterval = 0
+    @Published var playbackVolume: Double = 0.8
 
     private let detector = IPodDetector()
+    private var audio: AVAudioPlayer?
+    private let playbackBridge = PlaybackBridge()
+    private var ticker: Timer?
+    private var playQueue: [UInt32] = []
+    private var playIndex = 0
 
     init() {
+        playbackBridge.owner = self
         detector.onChange = { [weak self] devices in
             Task { @MainActor in self?.handleDevices(devices) }
         }
@@ -28,15 +43,22 @@ final class AppModel: ObservableObject {
         device = devices.first
         if let dev = device {
             if previous?.mountPoint != dev.mountPoint {
+                stopPlayback()
                 status = "Connected: \(dev.displayName)"
+                notice = ""
                 loadLibrary()
             }
             updateCapacity()
         } else {
+            stopPlayback()
             tracks = []
+            playlists = []
             status = "No iPod connected"
+            notice = ""
             capacity = ""
             fractionUsed = 0
+            volumeTotal = 0
+            volumeFree = 0
         }
     }
 
@@ -44,49 +66,67 @@ final class AppModel: ObservableObject {
         guard let dev = device,
               let vals = try? dev.mountPoint.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey]),
               let free = vals.volumeAvailableCapacity, let total = vals.volumeTotalCapacity, total > 0 else {
-            capacity = ""; fractionUsed = 0; return
+            capacity = ""; fractionUsed = 0; volumeTotal = 0; volumeFree = 0; return
         }
         let used = total - free
         fractionUsed = Double(used) / Double(total)
+        volumeTotal = Int64(total)
+        volumeFree = Int64(free)
         let f = ByteCountFormatter()
         f.countStyle = .file
         capacity = "\(f.string(fromByteCount: Int64(free))) free of \(f.string(fromByteCount: Int64(total)))"
     }
 
-    /// Auto-sync: dropped files are copied and inserted into the iPod immediately.
-    func handleDrop(urls: [URL]) {
+    func fileURL(for track: Track) -> URL? {
+        device?.fileURL(forIPodPath: track.ipodPath)
+    }
+
+    /// Dropped files are copied onto the iPod. A playlist id also adds the new songs to that playlist.
+    func handleDrop(urls: [URL], playlistID: UInt64? = nil) {
         guard let dev = device, !isBusy else { return }
+        for url in urls { _ = url.startAccessingSecurityScopedResource() }
         let fm = FileManager.default
         let candidates = urls.filter { url in
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return false }
-            if isDir.boolValue { return true } // folders are expanded by the engine
+            if isDir.boolValue { return true }
             let ext = url.pathExtension.lowercased()
             return AudioMetadata.supportedExtensions.contains(ext) || AudioConverter.convertibleExtensions.contains(ext)
         }
         guard !candidates.isEmpty else {
-            status = "No audio files or folders in drop"
+            for url in urls { url.stopAccessingSecurityScopedResource() }
+            notice = "No audio files or folders in drop"
+            status = notice
             return
         }
         isBusy = true
-        status = "Adding…"
+        notice = "Adding…"
+        status = notice
+        let playlistName = playlistID.flatMap { id in playlists.first { $0.id == id }?.name }
         Task.detached(priority: .userInitiated) {
+            defer { for url in urls { url.stopAccessingSecurityScopedResource() } }
             do {
-                let result = try await SyncEngine(device: dev).add(files: candidates)
-                await MainActor.run {
-                    let n = result.added.count
-                    var msg = n > 0
-                        ? "Added \(n) song\(n == 1 ? "" : "s") — click Eject, then they appear on the iPod"
-                        : "Nothing added"
-                    if !result.skipped.isEmpty { msg += " · skipped \(result.skipped.count)" }
-                    self.status = msg
-                    self.isBusy = false
-                    self.updateCapacity()
-                    self.loadLibrary()
+                let engine = SyncEngine(device: dev)
+                let result = try await engine.add(files: candidates)
+                let n = result.added.count
+                var msg = n > 0
+                    ? "Added \(n) song\(n == 1 ? "" : "s")"
+                    : "Nothing added"
+                if let playlistID, !result.addedTrackIds.isEmpty {
+                    do {
+                        try engine.addToPlaylist(id: playlistID, trackIds: result.addedTrackIds)
+                        if let playlistName, n > 0 { msg += " to \(playlistName)" }
+                    } catch {
+                        msg += " · playlist update failed: \(error.localizedDescription)"
+                    }
                 }
+                if n > 0 { msg += " — click Eject, then they appear on the iPod" }
+                if !result.skipped.isEmpty { msg += " · skipped \(result.skipped.count)" }
+                await MainActor.run { self.loadLibrary(finalNotice: msg) }
             } catch {
                 await MainActor.run {
-                    self.status = "Sync failed: \(error.localizedDescription)"
+                    self.notice = "Sync failed: \(error.localizedDescription)"
+                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -96,42 +136,47 @@ final class AppModel: ObservableObject {
     /// Remove the selected tracks from the iPod (and delete their audio files).
     func remove(ids: Set<UInt32>) {
         guard let dev = device, !ids.isEmpty, !isBusy else { return }
+        if ids.contains(where: { $0 == nowPlaying }) { stopPlayback() }
         isBusy = true
-        status = "Removing \(ids.count) song\(ids.count == 1 ? "" : "s")…"
+        notice = "Removing \(ids.count) song\(ids.count == 1 ? "" : "s")…"
+        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 let n = try SyncEngine(device: dev).remove(trackIds: ids)
-                await MainActor.run {
-                    self.status = "Removed \(n) song\(n == 1 ? "" : "s") — click Eject to update the iPod"
-                    self.isBusy = false
-                    self.loadLibrary()
-                }
+                let msg = "Removed \(n) song\(n == 1 ? "" : "s") — click Eject to update the iPod"
+                await MainActor.run { self.loadLibrary(finalNotice: msg) }
             } catch {
                 await MainActor.run {
-                    self.status = "Remove failed: \(error.localizedDescription)"
+                    self.notice = "Remove failed: \(error.localizedDescription)"
+                    self.status = self.notice
                     self.isBusy = false
                 }
             }
         }
     }
 
+    func setRating(id: UInt32, rating: Int) {
+        guard let track = tracks.first(where: { $0.id == id }) else { return }
+        editTrack(id: id, title: track.title, artist: track.artist, album: track.album,
+                  genre: track.genre, rating: rating, notice: "Rating saved — click Eject to update the iPod")
+    }
+
     /// Edit a track's metadata and rating, then write to the iPod.
-    func editTrack(id: UInt32, title: String, artist: String, album: String, genre: String, rating: Int) {
+    func editTrack(id: UInt32, title: String, artist: String, album: String, genre: String, rating: Int,
+                   notice done: String = "Saved — click Eject to update the iPod") {
         guard let dev = device, !isBusy else { return }
         isBusy = true
-        status = "Saving changes…"
+        notice = "Saving changes…"
+        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 try SyncEngine(device: dev).editTrack(id: id, title: title, artist: artist,
                                                        album: album, genre: genre, rating: rating)
-                await MainActor.run {
-                    self.status = "Saved — click Eject to update the iPod"
-                    self.isBusy = false
-                    self.loadLibrary()
-                }
+                await MainActor.run { self.loadLibrary(finalNotice: done) }
             } catch {
                 await MainActor.run {
-                    self.status = "Edit failed: \(error.localizedDescription)"
+                    self.notice = "Edit failed: \(error.localizedDescription)"
+                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -148,13 +193,18 @@ final class AppModel: ObservableObject {
         panel.message = "Choose a cover image"
         guard panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) else { return }
         isBusy = true
-        status = "Setting artwork…"
+        notice = "Setting artwork…"
+        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 try SyncEngine(device: dev).setArtwork(trackId: id, imageData: data)
-                await MainActor.run { self.status = "Artwork set — click Eject to update the iPod"; self.isBusy = false; self.loadLibrary() }
+                await MainActor.run { self.loadLibrary(finalNotice: "Artwork set — click Eject to update the iPod") }
             } catch {
-                await MainActor.run { self.status = "Set artwork failed: \(error.localizedDescription)"; self.isBusy = false }
+                await MainActor.run {
+                    self.notice = "Set artwork failed: \(error.localizedDescription)"
+                    self.status = self.notice
+                    self.isBusy = false
+                }
             }
         }
     }
@@ -170,13 +220,22 @@ final class AppModel: ObservableObject {
         panel.message = "Choose where to export \(ids.count) song\(ids.count == 1 ? "" : "s")"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
         isBusy = true
-        status = "Exporting…"
+        notice = "Exporting…"
+        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 let n = try SyncEngine(device: dev).export(trackIds: ids, to: dir)
-                await MainActor.run { self.status = "Exported \(n) song\(n == 1 ? "" : "s") to \(dir.lastPathComponent)"; self.isBusy = false }
+                await MainActor.run {
+                    self.notice = "Exported \(n) song\(n == 1 ? "" : "s") to \(dir.lastPathComponent)"
+                    self.status = self.notice
+                    self.isBusy = false
+                }
             } catch {
-                await MainActor.run { self.status = "Export failed: \(error.localizedDescription)"; self.isBusy = false }
+                await MainActor.run {
+                    self.notice = "Export failed: \(error.localizedDescription)"
+                    self.status = self.notice
+                    self.isBusy = false
+                }
             }
         }
     }
@@ -186,13 +245,18 @@ final class AppModel: ObservableObject {
     private func runPlaylist(_ statusMsg: String, _ work: @escaping @Sendable (SyncEngine) throws -> Void) {
         guard let dev = device, !isBusy else { return }
         isBusy = true
+        notice = statusMsg
         status = statusMsg
         Task.detached(priority: .userInitiated) {
             do {
                 try work(SyncEngine(device: dev))
-                await MainActor.run { self.isBusy = false; self.status = "Done — click Eject to update the iPod"; self.loadLibrary() }
+                await MainActor.run { self.loadLibrary(finalNotice: "Done — click Eject to update the iPod") }
             } catch {
-                await MainActor.run { self.isBusy = false; self.status = "Playlist error: \(error.localizedDescription)" }
+                await MainActor.run {
+                    self.notice = "Playlist error: \(error.localizedDescription)"
+                    self.status = self.notice
+                    self.isBusy = false
+                }
             }
         }
     }
@@ -216,38 +280,52 @@ final class AppModel: ObservableObject {
     func addToPlaylist(id: UInt64, trackIds: [UInt32]) {
         runPlaylist("Adding to playlist…") { try $0.addToPlaylist(id: id, trackIds: trackIds) }
     }
+    func removeFromPlaylist(id: UInt64, trackIds: [UInt32]) {
+        runPlaylist("Removing from playlist…") { try $0.removeFromPlaylist(id: id, trackIds: trackIds) }
+    }
 
     /// Re-encode the selected tracks to 44.1 kHz AAC (helps older iPods).
     func reencode(ids: Set<UInt32>) {
         guard let dev = device, !isBusy, !ids.isEmpty else { return }
         isBusy = true
-        status = "Re-encoding \(ids.count) song\(ids.count == 1 ? "" : "s") to 44.1 kHz…"
+        notice = "Re-encoding \(ids.count) song\(ids.count == 1 ? "" : "s") to 44.1 kHz…"
+        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 let n = try SyncEngine(device: dev).reencode(trackIds: ids)
-                await MainActor.run { self.status = "Re-encoded \(n) song\(n == 1 ? "" : "s") — click Eject"; self.isBusy = false; self.loadLibrary() }
+                await MainActor.run { self.loadLibrary(finalNotice: "Re-encoded \(n) song\(n == 1 ? "" : "s") — click Eject") }
             } catch {
-                await MainActor.run { self.status = "Re-encode failed: \(error.localizedDescription)"; self.isBusy = false }
+                await MainActor.run {
+                    self.notice = "Re-encode failed: \(error.localizedDescription)"
+                    self.status = self.notice
+                    self.isBusy = false
+                }
             }
         }
     }
 
     func eject() {
         guard let dev = device, !isBusy else { return }
+        stopPlayback()
         do {
             try NSWorkspace.shared.unmountAndEjectDevice(at: dev.mountPoint)
-            status = "Ejected \(dev.displayName) — safe to unplug"
+            notice = "Ejected \(dev.displayName) — safe to unplug"
+            status = notice
             device = nil
             tracks = []
+            playlists = []
         } catch {
-            status = "Eject failed: \(error.localizedDescription)"
+            notice = "Eject failed: \(error.localizedDescription)"
+            status = notice
         }
     }
 
-    func loadLibrary() {
+    func loadLibrary(finalNotice: String? = nil) {
         guard let dev = device else { return }
-        isBusy = true
-        status = "Reading library…"
+        if finalNotice == nil {
+            isBusy = true
+            status = "Reading library…"
+        }
         Task.detached(priority: .userInitiated) {
             do {
                 let db = try ITunesDB.read(from: dev)
@@ -257,15 +335,153 @@ final class AppModel: ObservableObject {
                     self.tracks = loaded
                     self.playlists = pls
                     self.status = "\(loaded.count) songs on \(dev.displayName)"
+                    self.notice = finalNotice ?? ""
                     self.isBusy = false
                     self.updateCapacity()
                 }
             } catch {
                 await MainActor.run {
-                    self.status = "Failed to read library: \(error.localizedDescription)"
+                    self.notice = "Failed to read library: \(error.localizedDescription)"
+                    self.status = self.notice
                     self.isBusy = false
                 }
             }
+        }
+    }
+
+    // MARK: Playback
+
+    func play(track: Track, queue: [Track]) {
+        playQueue = queue.map(\.id)
+        playIndex = queue.firstIndex(where: { $0.id == track.id }) ?? 0
+        startCurrent()
+    }
+
+    func togglePlayback(queue: [Track], selected: Set<UInt32>) {
+        if isPlaying {
+            audio?.pause()
+            isPlaying = false
+            stopTicker()
+            return
+        }
+        if audio != nil, nowPlaying != nil {
+            audio?.play()
+            isPlaying = true
+            startTicker()
+            return
+        }
+        guard let start = queue.first(where: { selected.contains($0.id) }) ?? queue.first else { return }
+        play(track: start, queue: queue)
+    }
+
+    func nextTrack() {
+        guard playIndex + 1 < playQueue.count else { return }
+        playIndex += 1
+        startCurrent()
+    }
+
+    func previousTrack() {
+        if playhead > 2 {
+            audio?.currentTime = 0
+            playhead = 0
+            return
+        }
+        guard playIndex > 0 else {
+            audio?.currentTime = 0
+            playhead = 0
+            return
+        }
+        playIndex -= 1
+        startCurrent()
+    }
+
+    func setPlaybackVolume(_ value: Double) {
+        playbackVolume = min(1, max(0, value))
+        audio?.volume = Float(playbackVolume)
+    }
+
+    func seek(to fraction: Double) {
+        guard let audio, audio.duration.isFinite, audio.duration > 0 else { return }
+        let t = audio.duration * min(1, max(0, fraction))
+        audio.currentTime = t
+        playhead = t
+    }
+
+    func trackFinished() {
+        if playIndex + 1 < playQueue.count {
+            playIndex += 1
+            startCurrent()
+        } else {
+            isPlaying = false
+            stopTicker()
+        }
+    }
+
+    private func startCurrent() {
+        guard playQueue.indices.contains(playIndex),
+              let track = tracks.first(where: { $0.id == playQueue[playIndex] }) else {
+            stopPlayback()
+            return
+        }
+        guard let url = fileURL(for: track), FileManager.default.fileExists(atPath: url.path) else {
+            notice = "Can't find the file for \(track.title)"
+            status = notice
+            return
+        }
+        do {
+            let player = try AVAudioPlayer(contentsOf: url)
+            player.delegate = playbackBridge
+            player.volume = Float(playbackVolume)
+            player.prepareToPlay()
+            stopTicker()
+            audio = player
+            nowPlaying = track.id
+            playDuration = player.duration
+            playhead = 0
+            player.play()
+            isPlaying = true
+            startTicker()
+        } catch {
+            notice = "Can't play \(track.title)"
+            status = notice
+            isPlaying = false
+        }
+    }
+
+    private func stopPlayback() {
+        audio?.stop()
+        audio = nil
+        isPlaying = false
+        nowPlaying = nil
+        playhead = 0
+        playDuration = 0
+        playQueue = []
+        stopTicker()
+    }
+
+    private func startTicker() {
+        stopTicker()
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let audio = self.audio else { return }
+                self.playhead = audio.currentTime
+                if audio.duration.isFinite { self.playDuration = audio.duration }
+            }
+        }
+    }
+
+    private func stopTicker() {
+        ticker?.invalidate()
+        ticker = nil
+    }
+}
+
+final class PlaybackBridge: NSObject, AVAudioPlayerDelegate {
+    weak var owner: AppModel?
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            self.owner?.trackFinished()
         }
     }
 }

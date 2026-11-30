@@ -24,6 +24,13 @@ public struct IPodDevice: Identifiable, Hashable, Sendable {
         return family.label
     }
 
+    /// Map a colon-separated iPod path (":iPod_Control:Music:F00:ABCD.mp3") to a file URL.
+    public func fileURL(forIPodPath path: String) -> URL {
+        path.split(separator: ":").reduce(mountPoint) { partial, part in
+            partial.appendingPathComponent(String(part))
+        }
+    }
+
     public init(mountPoint: URL, volumeName: String, firewireGUID: String?,
                 modelNumber: String?, serialNumber: String?, family: IPodFamily) {
         self.mountPoint = mountPoint

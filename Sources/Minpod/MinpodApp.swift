@@ -1,5 +1,6 @@
 import SwiftUI
 import MinpodKit
+import MinpodUI
 
 @main
 struct MinpodApp: App {
@@ -10,11 +11,22 @@ struct MinpodApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
-                .frame(minWidth: 760, minHeight: 480)
+                .frame(minWidth: 920, minHeight: 540)
         }
-        .windowToolbarStyle(.unified)
+        .windowStyle(.hiddenTitleBar)
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .newItem) {
+                Button("New Playlist…") {
+                    NotificationCenter.default.post(name: .minpodNewPlaylist, object: nil)
+                }
+                .keyboardShortcut("n")
+            }
+            CommandGroup(after: .pasteboard) {
+                Button("Get Info") {
+                    NotificationCenter.default.post(name: .minpodGetInfo, object: nil)
+                }
+                .keyboardShortcut("i")
+            }
         }
     }
 }
