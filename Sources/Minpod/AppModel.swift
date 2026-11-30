@@ -8,20 +8,27 @@ import MinpodUI
 @MainActor
 final class AppModel: ObservableObject {
     @Published var device: IPodDevice?
-    @Published var tracks: [Track] = []
-    @Published var status: String = "No iPod connected"
+    @Published var tracks: [Track] = [] { didSet { libraryVersion &+= 1 } }
+    /// Bumped whenever the songs or playlists change, so views can cache work.
+    private(set) var libraryVersion = 0
     @Published var isBusy = false
     @Published var capacity: String = ""
     @Published var fractionUsed: Double = 0
     @Published var volumeTotal: Int64 = 0
     @Published var volumeFree: Int64 = 0
-    @Published var playlists: [ITunesDB.PlaylistInfo] = []
-    @Published var notice: String = ""
+    @Published var playlists: [ITunesDB.PlaylistInfo] = [] { didSet { libraryVersion &+= 1 } }
+    /// The status-bar message. Results clear themselves after a few seconds so
+    /// the song count / selection summary comes back.
+    @Published var notice: String = "" {
+        didSet { scheduleNoticeClear() }
+    }
+    private var noticeClear: Task<Void, Never>?
     @Published var nowPlaying: UInt32?
     @Published var isPlaying = false
     @Published var playhead: TimeInterval = 0
     @Published var playDuration: TimeInterval = 0
-    @Published var playbackVolume: Double = 0.8
+    @Published var playbackVolume: Double = UserDefaults.standard.object(forKey: AppModel.volumeKey) as? Double ?? 0.8
+    static let volumeKey = "playbackVolume"
     @Published var shuffle = false
     /// 0 = off, 1 = repeat all, 2 = repeat one.
     @Published var repeatMode = 0
@@ -34,6 +41,8 @@ final class AppModel: ObservableObject {
     /// The queue in list order, so turning shuffle off restores it.
     private var baseQueue: [UInt32] = []
     private var playIndex = 0
+    /// Bumped for every song loaded; a "finished" callback from an older one is ignored.
+    private var playerGeneration = 0
 
     init() {
         playbackBridge.owner = self
@@ -44,13 +53,45 @@ final class AppModel: ObservableObject {
         handleDevices(detector.currentDevices())
     }
 
+    private func scheduleNoticeClear() {
+        noticeClear?.cancel()
+        let shown = notice
+        guard !shown.isEmpty else { return }
+        // "Safe to unplug" stays until something else happens.
+        if shown.hasPrefix("Ejected") { return }
+        let failed = shown.localizedCaseInsensitiveContains("fail") || shown.hasPrefix("Can't")
+        noticeClear = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: (failed ? 15 : 6) * 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            // Progress messages ("Adding…") stay until the work finishes.
+            if self.notice == shown, !self.isBusy { self.notice = "" }
+        }
+    }
+
+    /// Writes run one at a time. Say so instead of silently ignoring a request.
+    private func refuseIfBusy() -> Bool {
+        guard isBusy else { return false }
+        let progress = notice
+        notice = "Minpod is still working on the last change — try again in a moment"
+        let refusal = notice
+        // Then put the progress message ("Adding…") back.
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, self.isBusy, self.notice == refusal else { return }
+            self.notice = progress
+        }
+        return true
+    }
+
     private func handleDevices(_ devices: [IPodDevice]) {
         let previous = device
-        device = devices.first
+        // Stay with the iPod we have while it's still mounted; plugging in a
+        // second one must not switch underneath a write or playback.
+        device = devices.first { $0.mountPoint == previous?.mountPoint } ?? devices.first
         if let dev = device {
             if previous?.mountPoint != dev.mountPoint {
                 stopPlayback()
-                status = "Connected: \(dev.displayName)"
+                isBusy = false
                 notice = ""
                 loadLibrary()
             }
@@ -59,8 +100,9 @@ final class AppModel: ObservableObject {
             stopPlayback()
             tracks = []
             playlists = []
-            status = "No iPod connected"
-            notice = ""
+            isBusy = false
+            // After our own eject, keep "safe to unplug" on screen.
+            if previous != nil { notice = "" }
             capacity = ""
             fractionUsed = 0
             volumeTotal = 0
@@ -89,7 +131,8 @@ final class AppModel: ObservableObject {
 
     /// File ▸ Add to Library…: pick songs or folders and copy them onto the iPod.
     func chooseAndAddFiles() {
-        guard device != nil, !isBusy else { return }
+        guard device != nil else { return }
+        if refuseIfBusy() { return }
         let panel = NSOpenPanel()
         panel.title = "Add to Library"
         panel.prompt = "Choose"
@@ -102,7 +145,8 @@ final class AppModel: ObservableObject {
 
     /// Dropped files are copied onto the iPod. A playlist id also adds the new songs to that playlist.
     func handleDrop(urls: [URL], playlistID: UInt64? = nil) {
-        guard let dev = device, !isBusy else { return }
+        guard let dev = device else { return }
+        if refuseIfBusy() { return }
         for url in urls { _ = url.startAccessingSecurityScopedResource() }
         let fm = FileManager.default
         let candidates = urls.filter { url in
@@ -115,12 +159,10 @@ final class AppModel: ObservableObject {
         guard !candidates.isEmpty else {
             for url in urls { url.stopAccessingSecurityScopedResource() }
             notice = "No audio files or folders in drop"
-            status = notice
             return
         }
         isBusy = true
         notice = "Adding…"
-        status = notice
         let playlistName = playlistID.flatMap { id in playlists.first { $0.id == id }?.name }
         Task.detached(priority: .userInitiated) {
             defer { for url in urls { url.stopAccessingSecurityScopedResource() } }
@@ -145,7 +187,6 @@ final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.notice = "Sync failed: \(error.localizedDescription)"
-                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -154,11 +195,11 @@ final class AppModel: ObservableObject {
 
     /// Remove the selected tracks from the iPod (and delete their audio files).
     func remove(ids: Set<UInt32>) {
-        guard let dev = device, !ids.isEmpty, !isBusy else { return }
+        guard let dev = device, !ids.isEmpty else { return }
+        if refuseIfBusy() { return }
         if ids.contains(where: { $0 == nowPlaying }) { stopPlayback() }
         isBusy = true
         notice = "Removing \(ids.count) song\(ids.count == 1 ? "" : "s")…"
-        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 let n = try SyncEngine(device: dev).remove(trackIds: ids)
@@ -167,7 +208,6 @@ final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.notice = "Remove failed: \(error.localizedDescription)"
-                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -183,10 +223,10 @@ final class AppModel: ObservableObject {
     /// Edit a track's metadata and rating, then write to the iPod.
     func editTrack(id: UInt32, title: String, artist: String, album: String, genre: String, rating: Int,
                    notice done: String = "Saved — click Eject to update the iPod") {
-        guard let dev = device, !isBusy else { return }
+        guard let dev = device else { return }
+        if refuseIfBusy() { return }
         isBusy = true
         notice = "Saving changes…"
-        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 try SyncEngine(device: dev).editTrack(id: id, title: title, artist: artist,
@@ -195,7 +235,6 @@ final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.notice = "Edit failed: \(error.localizedDescription)"
-                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -204,7 +243,8 @@ final class AppModel: ObservableObject {
 
     /// Pick an image and set it as the selected track's cover.
     func chooseAndSetArtwork(id: UInt32) {
-        guard let dev = device, !isBusy else { return }
+        guard let dev = device else { return }
+        if refuseIfBusy() { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
         panel.canChooseDirectories = false
@@ -213,7 +253,6 @@ final class AppModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) else { return }
         isBusy = true
         notice = "Setting artwork…"
-        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 try SyncEngine(device: dev).setArtwork(trackId: id, imageData: data)
@@ -221,7 +260,6 @@ final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.notice = "Set artwork failed: \(error.localizedDescription)"
-                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -230,7 +268,8 @@ final class AppModel: ObservableObject {
 
     /// Pick a folder and export the selected tracks to it.
     func exportSelected(ids: Set<UInt32>) {
-        guard let dev = device, !isBusy, !ids.isEmpty else { return }
+        guard let dev = device, !ids.isEmpty else { return }
+        if refuseIfBusy() { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -240,19 +279,16 @@ final class AppModel: ObservableObject {
         guard panel.runModal() == .OK, let dir = panel.url else { return }
         isBusy = true
         notice = "Exporting…"
-        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 let n = try SyncEngine(device: dev).export(trackIds: ids, to: dir)
                 await MainActor.run {
                     self.notice = "Exported \(n) song\(n == 1 ? "" : "s") to \(dir.lastPathComponent)"
-                    self.status = self.notice
                     self.isBusy = false
                 }
             } catch {
                 await MainActor.run {
                     self.notice = "Export failed: \(error.localizedDescription)"
-                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -262,10 +298,10 @@ final class AppModel: ObservableObject {
     // MARK: Playlists
 
     private func runPlaylist(_ statusMsg: String, _ work: @escaping @Sendable (SyncEngine) throws -> Void) {
-        guard let dev = device, !isBusy else { return }
+        guard let dev = device else { return }
+        if refuseIfBusy() { return }
         isBusy = true
         notice = statusMsg
-        status = statusMsg
         Task.detached(priority: .userInitiated) {
             do {
                 try work(SyncEngine(device: dev))
@@ -273,7 +309,6 @@ final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.notice = "Playlist error: \(error.localizedDescription)"
-                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -305,10 +340,10 @@ final class AppModel: ObservableObject {
 
     /// Re-encode the selected tracks to 44.1 kHz AAC (helps older iPods).
     func reencode(ids: Set<UInt32>) {
-        guard let dev = device, !isBusy, !ids.isEmpty else { return }
+        guard let dev = device, !ids.isEmpty else { return }
+        if refuseIfBusy() { return }
         isBusy = true
         notice = "Re-encoding \(ids.count) song\(ids.count == 1 ? "" : "s") to 44.1 kHz…"
-        status = notice
         Task.detached(priority: .userInitiated) {
             do {
                 let n = try SyncEngine(device: dev).reencode(trackIds: ids)
@@ -316,7 +351,6 @@ final class AppModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.notice = "Re-encode failed: \(error.localizedDescription)"
-                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -324,26 +358,38 @@ final class AppModel: ObservableObject {
     }
 
     func eject() {
-        guard let dev = device, !isBusy else { return }
+        guard let dev = device else { return }
+        if refuseIfBusy() { return }
         stopPlayback()
-        do {
-            try NSWorkspace.shared.unmountAndEjectDevice(at: dev.mountPoint)
-            notice = "Ejected \(dev.displayName) — safe to unplug"
-            status = notice
-            device = nil
-            tracks = []
-            playlists = []
-        } catch {
-            notice = "Eject failed: \(error.localizedDescription)"
-            status = notice
+        isBusy = true
+        notice = "Ejecting \(dev.displayName)…"
+        // Unmounting waits for the iPod to flush; keep the window responsive.
+        Task.detached(priority: .userInitiated) {
+            do {
+                try NSWorkspace.shared.unmountAndEjectDevice(at: dev.mountPoint)
+                await MainActor.run {
+                    self.isBusy = false
+                    self.device = nil
+                    self.tracks = []
+                    self.playlists = []
+                    self.notice = "Ejected \(dev.displayName) — safe to unplug"
+                }
+            } catch {
+                await MainActor.run {
+                    self.isBusy = false
+                    self.notice = "Eject failed: \(error.localizedDescription)"
+                }
+            }
         }
     }
 
     func loadLibrary(finalNotice: String? = nil) {
-        guard let dev = device else { return }
+        guard let dev = device else {
+            isBusy = false
+            return
+        }
         if finalNotice == nil {
             isBusy = true
-            status = "Reading library…"
         }
         Task.detached(priority: .userInitiated) {
             do {
@@ -351,17 +397,17 @@ final class AppModel: ObservableObject {
                 let loaded = db.tracks
                 let pls = db.userPlaylists
                 await MainActor.run {
+                    // The iPod changed while reading: this result is for the old one.
+                    guard self.device?.mountPoint == dev.mountPoint else { return }
                     self.tracks = loaded
                     self.playlists = pls
-                    self.status = "\(loaded.count) songs on \(dev.displayName)"
-                    self.notice = finalNotice ?? ""
                     self.isBusy = false
+                    self.notice = finalNotice ?? ""
                     self.updateCapacity()
                 }
             } catch {
                 await MainActor.run {
                     self.notice = "Failed to read library: \(error.localizedDescription)"
-                    self.status = self.notice
                     self.isBusy = false
                 }
             }
@@ -372,6 +418,7 @@ final class AppModel: ObservableObject {
 
     func play(track: Track, queue: [Track]) {
         baseQueue = queue.map(\.id)
+        if !baseQueue.contains(track.id) { baseQueue.insert(track.id, at: 0) }
         if shuffle {
             var rest = baseQueue.filter { $0 != track.id }
             rest.shuffle()
@@ -381,7 +428,7 @@ final class AppModel: ObservableObject {
             playQueue = baseQueue
             playIndex = baseQueue.firstIndex(of: track.id) ?? 0
         }
-        startCurrent()
+        startCurrent(autoplay: true)
     }
 
     func toggleShuffle() {
@@ -404,7 +451,10 @@ final class AppModel: ObservableObject {
         repeatMode = (repeatMode + 1) % 3
     }
 
+    /// Space / the play button. With nothing loaded, starts the selected song
+    /// (or, with shuffle on and nothing selected, a random one).
     func togglePlayback(queue: [Track], selected: Set<UInt32>) {
+        endScrub()
         if isPlaying {
             audio?.pause()
             isPlaying = false
@@ -417,39 +467,46 @@ final class AppModel: ObservableObject {
             startTicker()
             return
         }
-        guard let start = queue.first(where: { selected.contains($0.id) }) ?? queue.first else { return }
+        let start = queue.first(where: { selected.contains($0.id) })
+            ?? (shuffle ? queue.randomElement() : queue.first)
+        guard let start else { return }
         play(track: start, queue: queue)
     }
 
+    /// Next song. Keeps playing or stays paused, like iTunes; past the last
+    /// song (without Repeat All) playback stops and the display clears.
     func nextTrack() {
+        guard !playQueue.isEmpty else { return }
+        let autoplay = isPlaying
         if playIndex + 1 < playQueue.count {
             playIndex += 1
-        } else if repeatMode == 1, !playQueue.isEmpty {
-            playIndex = 0
+        } else if repeatMode == 1 {
+            wrapAround()
         } else {
+            stopPlayback()
             return
         }
-        startCurrent()
+        startCurrent(autoplay: autoplay)
     }
 
+    /// Previous: more than 2 s in, back to the start of the song; otherwise
+    /// the song before it.
     func previousTrack() {
-        if playhead > 2 {
+        endScrub()
+        if playhead > 2 || playIndex == 0 {
             audio?.currentTime = 0
             playhead = 0
             return
         }
-        guard playIndex > 0 else {
-            audio?.currentTime = 0
-            playhead = 0
-            return
-        }
+        let autoplay = isPlaying
         playIndex -= 1
-        startCurrent()
+        startCurrent(autoplay: autoplay, step: -1)
     }
 
     func setPlaybackVolume(_ value: Double) {
         playbackVolume = min(1, max(0, value))
         audio?.volume = Float(playbackVolume)
+        UserDefaults.standard.set(playbackVolume, forKey: Self.volumeKey)
     }
 
     func seek(to fraction: Double) {
@@ -472,7 +529,7 @@ final class AppModel: ObservableObject {
     func playFromUpNext(_ id: UInt32) {
         guard let index = playQueue.indices.dropFirst(playIndex + 1).first(where: { playQueue[$0] == id }) else { return }
         playIndex = index
-        startCurrent()
+        startCurrent(autoplay: true)
     }
 
     // MARK: Arrow-key scrubbing
@@ -498,15 +555,17 @@ final class AppModel: ObservableObject {
             playhead = t
         case .end:
             guard let position = scrubPosition else { return }
-            scrubPosition = nil
+            let resume = resumeAfterScrub
+            endScrub()
             if position >= audio.duration - 0.05 {
-                // Scrubbed off the end: move on, as if the song had finished.
-                trackFinished()
+                // Scrubbed off the end: on to the next song, playing only if
+                // it was playing before.
+                advanceAfterFinish(autoplay: resume)
                 return
             }
             audio.currentTime = position
             playhead = position
-            if resumeAfterScrub {
+            if resume {
                 audio.volume = 0
                 audio.play()
                 audio.setVolume(Float(playbackVolume), fadeDuration: 0.06)
@@ -514,53 +573,105 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func trackFinished() {
-        if repeatMode == 2 {
-            startCurrent()
+    /// Forget an in-progress scrub (another action took over).
+    private func endScrub() {
+        scrubPosition = nil
+        resumeAfterScrub = false
+    }
+
+    /// The player reports a song ended (or couldn't be decoded).
+    fileprivate func playerFinished(generation: Int, decodeError: Bool) {
+        // A callback from a player we've already replaced (Next pressed just
+        // as the song ended) must not skip another song.
+        guard generation == playerGeneration, audio != nil else { return }
+        // A song that can't be decoded is skipped even with Repeat One.
+        advanceAfterFinish(autoplay: true, skipCurrent: decodeError)
+    }
+
+    func trackFinished() { advanceAfterFinish(autoplay: true) }
+
+    private func advanceAfterFinish(autoplay: Bool, skipCurrent: Bool = false) {
+        if repeatMode == 2, !skipCurrent {
+            startCurrent(autoplay: autoplay)
         } else if playIndex + 1 < playQueue.count {
             playIndex += 1
-            startCurrent()
+            startCurrent(autoplay: autoplay)
         } else if repeatMode == 1, !playQueue.isEmpty {
-            playIndex = 0
-            startCurrent()
+            wrapAround()
+            startCurrent(autoplay: autoplay)
         } else {
-            isPlaying = false
-            stopTicker()
+            // End of the list: iTunes stops and clears the display.
+            stopPlayback()
         }
     }
 
-    private func startCurrent() {
-        guard playQueue.indices.contains(playIndex),
-              let track = tracks.first(where: { $0.id == playQueue[playIndex] }) else {
-            stopPlayback()
-            return
+    /// Back to the top for Repeat All; with shuffle on, a fresh order each pass.
+    private func wrapAround() {
+        if shuffle, playQueue.count > 1 {
+            let last = playQueue[min(playIndex, playQueue.count - 1)]
+            playQueue.shuffle()
+            // Don't open the new pass with the song that just played.
+            if playQueue[0] == last { playQueue.swapAt(0, Int.random(in: 1..<playQueue.count)) }
         }
-        guard let url = fileURL(for: track), FileManager.default.fileExists(atPath: url.path) else {
-            notice = "Can't find the file for \(track.title)"
-            status = notice
-            return
+        playIndex = 0
+    }
+
+    /// Load the song at `playIndex`. Songs that were deleted, whose file is
+    /// missing, or that won't decode are skipped (in the `step` direction)
+    /// rather than leaving the old song half-loaded; if nothing in the queue
+    /// can play, playback stops.
+    private func startCurrent(autoplay: Bool, step: Int = 1) {
+        endScrub()
+        let byID = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var unplayable: [String] = []
+        var attempts = 0
+        while playQueue.indices.contains(playIndex), attempts < playQueue.count {
+            attempts += 1
+            if let track = byID[playQueue[playIndex]] {
+                if let url = fileURL(for: track), FileManager.default.fileExists(atPath: url.path),
+                   let player = try? AVAudioPlayer(contentsOf: url) {
+                    load(player, track: track, autoplay: autoplay)
+                    if !unplayable.isEmpty { notice = "Skipped \(unplayable.joined(separator: ", ")) — can't play it" }
+                    return
+                }
+                unplayable.append(track.title)
+            }
+            let next = playIndex + step
+            if playQueue.indices.contains(next) {
+                playIndex = next
+            } else if step > 0, repeatMode == 1 {
+                playIndex = 0
+            } else {
+                break
+            }
         }
-        do {
-            let player = try AVAudioPlayer(contentsOf: url)
-            player.delegate = playbackBridge
-            player.volume = Float(playbackVolume)
-            player.prepareToPlay()
-            stopTicker()
-            audio = player
-            nowPlaying = track.id
-            playDuration = player.duration
-            playhead = 0
+        stopPlayback()
+        if !unplayable.isEmpty { notice = "Can't play \(unplayable.first!)" }
+    }
+
+    private func load(_ player: AVAudioPlayer, track: Track, autoplay: Bool) {
+        audio?.stop()
+        stopTicker()
+        playerGeneration += 1
+        playbackBridge.generation = playerGeneration
+        player.delegate = playbackBridge
+        player.volume = Float(playbackVolume)
+        player.prepareToPlay()
+        audio = player
+        nowPlaying = track.id
+        playDuration = player.duration.isFinite ? player.duration : 0
+        playhead = 0
+        if autoplay {
             player.play()
             isPlaying = true
             startTicker()
-        } catch {
-            notice = "Can't play \(track.title)"
-            status = notice
+        } else {
             isPlaying = false
         }
     }
 
     private func stopPlayback() {
+        endScrub()
         audio?.stop()
         audio = nil
         isPlaying = false
@@ -569,18 +680,22 @@ final class AppModel: ObservableObject {
         playDuration = 0
         playQueue = []
         baseQueue = []
+        playIndex = 0
         stopTicker()
     }
 
     private func startTicker() {
         stopTicker()
-        ticker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        // .common so the time keeps moving while a menu is open or a slider is dragged.
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let audio = self.audio, self.scrubPosition == nil else { return }
                 self.playhead = audio.currentTime
                 if audio.duration.isFinite { self.playDuration = audio.duration }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        ticker = timer
     }
 
     private func stopTicker() {
@@ -589,12 +704,18 @@ final class AppModel: ObservableObject {
     }
 }
 
-final class PlaybackBridge: NSObject, AVAudioPlayerDelegate {
+final class PlaybackBridge: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     weak var owner: AppModel?
+    /// The player generation this delegate currently belongs to (set on the main actor).
+    var generation = 0
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in
-            self.owner?.trackFinished()
-        }
+        let gen = generation
+        Task { @MainActor in self.owner?.playerFinished(generation: gen, decodeError: !flag) }
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        let gen = generation
+        Task { @MainActor in self.owner?.playerFinished(generation: gen, decodeError: true) }
     }
 }

@@ -115,7 +115,8 @@ public final class ITunesDB {
         var path: String?
         if let mhlt = trackListHeader {
             if let mhit = mhlt.children.first(where: { $0.magic == "mhit" && $0.u32(at: 16) == id }) {
-                path = Track.from(mhit: mhit).ipodPath
+                let p = Track.from(mhit: mhit).ipodPath
+                path = p.isEmpty ? nil : p
             }
             mhlt.children.removeAll { $0.magic == "mhit" && $0.u32(at: 16) == id }
         }

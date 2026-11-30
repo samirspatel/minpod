@@ -32,6 +32,28 @@ final class DragTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: dest), payload)
     }
 
+    func testDraggingToFinderNeverReplacesAnExistingFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let source = dir.appendingPathComponent("SONG.mp3")
+        try Data("song".utf8).write(to: source)
+        let delegate = TrackPromiseDelegate()
+        let promise = TrackPromise.make(track: track(), sourceURL: source, delegate: delegate)
+        let dest = dir.appendingPathComponent("New Order - Blue Monday.mp3")
+        try Data("the user's own file".utf8).write(to: dest)
+        for _ in 0..<2 {
+            let done = expectation(description: "written")
+            delegate.filePromiseProvider(promise, writePromiseTo: dest) { error in
+                XCTAssertNil(error)
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 5)
+        }
+        XCTAssertEqual(try String(contentsOf: dest, encoding: .utf8), "the user's own file")
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("New Order - Blue Monday (1).mp3")), Data("song".utf8))
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("New Order - Blue Monday (2).mp3")), Data("song".utf8))
+    }
+
     func testPasteboardRoundTripAndTrackIDsWin() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

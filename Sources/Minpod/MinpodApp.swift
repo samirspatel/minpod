@@ -20,6 +20,7 @@ struct MinpodApp: App {
                     NotificationCenter.default.post(name: .minpodNewPlaylist, object: nil)
                 }
                 .keyboardShortcut("n")
+                .disabled(model.device == nil || model.isBusy)
                 Button("Add to Library…") { model.chooseAndAddFiles() }
                     .keyboardShortcut("o")
                     .disabled(model.device == nil || model.isBusy)
@@ -33,6 +34,7 @@ struct MinpodApp: App {
                     NotificationCenter.default.post(name: .minpodGetInfo, object: nil)
                 }
                 .keyboardShortcut("i")
+                .disabled(model.device == nil || model.isBusy)
             }
         }
     }

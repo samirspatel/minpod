@@ -134,15 +134,18 @@ struct VolumeSlider: View {
 }
 
 /// Song position in the LCD: a thin rounded groove that fills dark gray.
+/// Dragging moves the bar and seeks once on release — seeking on every mouse
+/// move would crackle.
 struct LCDProgress: View {
     var progress: Double
     var enabled: Bool
     var onSeek: (Double) -> Void
+    @State private var dragging: Double?
 
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 8)
-            let x = width * min(1, max(0, progress))
+            let x = width * min(1, max(0, dragging ?? progress))
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color(white: 0.97))
@@ -155,10 +158,16 @@ struct LCDProgress: View {
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 0).onChanged { drag in
-                    guard enabled else { return }
-                    onSeek(min(1, max(0, Double(drag.location.x / width))))
-                }
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        guard enabled else { return }
+                        dragging = min(1, max(0, Double(drag.location.x / width)))
+                    }
+                    .onEnded { drag in
+                        guard enabled else { return }
+                        dragging = nil
+                        onSeek(min(1, max(0, Double(drag.location.x / width))))
+                    }
             )
         }
         .frame(height: 10)

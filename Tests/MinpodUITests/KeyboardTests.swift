@@ -88,6 +88,37 @@ final class KeyboardTests: XCTestCase {
         XCTAssertEqual(table.selectedRowIndexes, IndexSet(integer: 2))
     }
 
+    func testSelectionSetByTheAppShowsInTheListEvenWhenFocused() throws {
+        click(row: 3)
+        state.selection = []
+        settle(0.1)
+        XCTAssertEqual(table.selectedRowIndexes, [])
+        state.selection = [106]
+        settle(0.1)
+        XCTAssertEqual(table.selectedRowIndexes, IndexSet(integer: 6))
+        assertOnlyRowPaintedSelected(6)
+    }
+
+    func testShiftRangeSurvivesTheListReloading() throws {
+        click(row: 4)
+        for _ in 0..<4 { key(125, shift: true) }
+        XCTAssertEqual(table.selectedRowIndexes, IndexSet(integersIn: 4...8))
+        state.tick += 1 // the next song starts, play counts change: the list reloads
+        settle(0.1)
+        XCTAssertEqual(table.selectedRowIndexes, IndexSet(integersIn: 4...8), "selection kept across reload")
+        key(126, shift: true)
+        XCTAssertEqual(table.selectedRowIndexes, IndexSet(integersIn: 4...7), "Shift-↑ shrinks from the same anchor")
+    }
+
+    func testSongsThatDisappearLeaveTheSelection() throws {
+        click(row: 2)
+        key(125, shift: true)
+        XCTAssertEqual(state.selection, [102, 103])
+        state.hidden = [103] // e.g. filtered out by search
+        settle(0.2)
+        XCTAssertEqual(state.selection, [102], "the app no longer acts on a hidden song")
+    }
+
     func testShiftClickThenArrowCollapses() throws {
         click(row: 2)
         click(row: 5, flags: .shift)
@@ -291,6 +322,7 @@ final class KeyboardTests: XCTestCase {
 final class SelectionState: ObservableObject {
     @Published var selection = Set<UInt32>()
     @Published var tick = 0
+    @Published var hidden = Set<UInt32>()
 }
 
 private struct StatefulList: View {
@@ -301,7 +333,7 @@ private struct StatefulList: View {
             Track(id: UInt32(100 + i), dbid: UInt64(100 + i), title: "Song \(i)", artist: "Artist",
                   album: "Album", genre: "Rock", lengthMS: 180_000, sizeBytes: 1, trackNumber: UInt32(i),
                   year: 2005, ipodPath: ":iPod_Control:Music:F00:S\(i).mp3", rating: 0, playCount: UInt32(state.tick))
-        }
+        }.filter { !state.hidden.contains($0.id) }
     }
 
     var body: some View {

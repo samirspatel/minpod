@@ -73,8 +73,9 @@ Requires macOS 14 Sonoma or later.
 - **Add songs** — drag files or folders onto the window or a playlist, or use
   File ▸ Add to Library. Folders are added recursively, and songs already on the
   iPod are skipped.
-- **Format conversion** — FLAC and other formats the iPod can't play are
-  converted to AAC on the way in.
+- **Format conversion** — FLAC and other formats the iPod can't play, and
+  hi-res audio above 48 kHz, are converted to AAC on the way in. Files that
+  aren't playable audio are skipped.
 - **Album art** — embedded covers are converted to the iPod's thumbnail formats
   and shown on the device. You can also set a cover from any image.
 - **Playlists** — create, rename, delete, and add or remove songs.
@@ -88,8 +89,14 @@ Requires macOS 14 Sonoma or later.
   Minpod (this isn't saved to the iPod).
 - **Capacity** — the status bar shows song count, total time, size, and free
   space.
-- **Safe writes** — the database is backed up before every change and written
-  atomically, with the device checksum recomputed so the iPod accepts it.
+- **Safe writes** — before every change the database is backed up (Minpod
+  keeps the original from before its first change plus the three most recent,
+  as `iTunesDB.minpod-backup*` in `iPod_Control/iTunes`), then written in one
+  step with the device checksum recomputed so the iPod accepts it. Minpod only
+  ever deletes song files inside `iPod_Control/Music`, and on iPods with a
+  checksum it confirms it has the right device ID before writing anything.
+- **Play counts** — plays, skips and ratings the iPod recorded are folded into
+  the library before songs are removed, as iTunes did.
 
 ## Keyboard shortcuts
 
@@ -98,7 +105,7 @@ Requires macOS 14 Sonoma or later.
 | ↑ / ↓ | Select the previous / next song |
 | Shift ↑ / ↓ | Extend or shrink the selection |
 | → / ← | Tap: jump 5 seconds. Hold: scrub silently, faster the longer you hold |
-| Space | Play / pause |
+| Space | Play / pause (from the song list or the sidebar) |
 | Return | Play the selected song |
 | ⌘O | Add to Library… |
 | ⌘N | New playlist |
@@ -109,7 +116,9 @@ Requires macOS 14 Sonoma or later.
 | ⌘E | Eject the iPod |
 
 In the display, click the remaining time to switch to the song's length, and
-click **☰** to see Up Next.
+click **☰** to see Up Next. Click a song's checkbox to skip it during
+playback; to check or uncheck several songs, select them and use the
+right-click menu.
 
 ## Supported iPods
 
@@ -146,6 +155,22 @@ make dmg      # build, package and verify build/Minpod.dmg
 | `make icon SRC=image.png` | Rebuild the app icon |
 | `make clean` | Remove build products |
 
+### Testing against a real iPod's database
+
+`make test` runs the unit and UI tests. The end-to-end tests in
+`Tests/MinpodKitTests/DeviceCopyTests.swift` run every kind of change Minpod
+makes (add, convert, playlists, edit, export, remove) against a **copy** of a
+real iPod's database and check the result after each step. Copy the iPod's
+`iPod_Control/iTunes/iTunesDB` and `iPod_Control/Device` folder into a folder
+laid out the same way, then:
+
+```bash
+MINPOD_IPOD_COPY=/path/to/copy swift test --filter DeviceCopyTests
+```
+
+Each test works on a fresh copy of that folder, so neither it nor the iPod is
+changed. Without the variable these tests are skipped.
+
 ### Releasing
 
 The version lives in the [`VERSION`](VERSION) file. To ship a release, bump it,
@@ -160,7 +185,7 @@ commit on `main`, then run `make release-github`. You need the
 | `Sources/MinpodUI` | The iTunes 11 style window: toolbar, sidebar, song list |
 | `Sources/Minpod` | The app: state, playback, menus |
 | `Sources/MinpodDoctor` | Command-line diagnostics for a connected iPod |
-| `Tests` | Database round-trip, drag and drop, and keyboard tests |
+| `Tests` | Database round-trip and end-to-end write tests, drag and drop, keyboard and sidebar tests |
 | `scripts` | App bundling, DMG, release, and icon scripts |
 
 ## How it works
@@ -188,7 +213,10 @@ reproduces what iTunes used to do:
 - Smart playlists aren't supported.
 - An iPod with **no songs at all** (for example, one just restored) can't be
   filled by Minpod yet: it copies the layout of a song already on the iPod. Add
-  one song with Finder or iTunes first.
+  one song with Finder or iTunes first. For the same reason Minpod won't remove
+  the last song on an iPod.
+- Albums, Artists and Genres narrow the list by name; there's no album-art grid.
+- ← / → scrub through the playing song (iTunes used them for previous/next).
 - Minpod isn't notarized (see [Download](#download)).
 
 ## Acknowledgements

@@ -67,7 +67,7 @@ public struct ArtworkWriter {
             let url = artworkDir.appendingPathComponent(f.ithmbFile)
             if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
             let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-            offsets[f.formatId] = UInt32(size ?? 0)
+            offsets[f.formatId] = UInt32(clamping: size)
             handles[f.formatId] = try FileHandle(forWritingTo: url)
             try handles[f.formatId]?.seekToEnd()
         }
