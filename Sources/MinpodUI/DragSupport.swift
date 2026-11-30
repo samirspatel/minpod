@@ -100,6 +100,8 @@ final class TrackPromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
         let q = OperationQueue()
         q.name = "minpod.file-promise"
         q.qualityOfService = .userInitiated
+        // One at a time, so two songs with the same name can't both claim "Name (1)".
+        q.maxConcurrentOperationCount = 1
         return q
     }()
 
@@ -113,14 +115,28 @@ final class TrackPromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
             return
         }
         do {
-            let fm = FileManager.default
-            if fm.fileExists(atPath: url.path) {
-                try fm.removeItem(at: url)
-            }
-            try fm.copyItem(at: source, to: url)
+            // Never replace a file that's already there (one of the user's, or
+            // another song with the same name): pick "Name (1).mp3" instead.
+            try FileManager.default.copyItem(at: source, to: Self.freeURL(for: url))
             completionHandler(nil)
         } catch {
             completionHandler(error)
+        }
+    }
+
+    /// `url`, or "Name (1).ext", "Name (2).ext"… — the first that doesn't exist.
+    static func freeURL(for url: URL) -> URL {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return url }
+        let dir = url.deletingLastPathComponent()
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        var i = 1
+        while true {
+            let name = ext.isEmpty ? "\(stem) (\(i))" : "\(stem) (\(i)).\(ext)"
+            let candidate = dir.appendingPathComponent(name)
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            i += 1
         }
     }
 

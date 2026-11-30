@@ -2,51 +2,6 @@ import SwiftUI
 import AppKit
 import MinpodKit
 
-public struct iTunesSearchField: NSViewRepresentable {
-    @Binding var text: String
-
-    public init(text: Binding<String>) { _text = text }
-
-    public func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
-
-    public func makeNSView(context: Context) -> NSSearchField {
-        let field = NSSearchField()
-        field.placeholderString = "Search Library"
-        field.controlSize = .regular
-        field.focusRingType = .none
-        field.font = iTunesTheme.text(11)
-        field.sendsSearchStringImmediately = true
-        field.sendsWholeSearchString = false
-        field.target = context.coordinator
-        field.action = #selector(Coordinator.submit(_:))
-        NotificationCenter.default.addObserver(
-            context.coordinator,
-            selector: #selector(Coordinator.edited(_:)),
-            name: NSControl.textDidChangeNotification,
-            object: field
-        )
-        return field
-    }
-
-    public func updateNSView(_ nsView: NSSearchField, context: Context) {
-        context.coordinator.text = $text
-        if nsView.stringValue != text { nsView.stringValue = text }
-    }
-
-    public final class Coordinator: NSObject {
-        var text: Binding<String>
-        init(text: Binding<String>) { self.text = text }
-        @objc func edited(_ note: Notification) {
-            guard let field = note.object as? NSSearchField else { return }
-            if field.stringValue != text.wrappedValue { text.wrappedValue = field.stringValue }
-        }
-        @objc func submit(_ sender: NSSearchField) {
-            if sender.stringValue != text.wrappedValue { text.wrappedValue = sender.stringValue }
-        }
-    }
-}
-
-
 public struct WindowChrome: NSViewRepresentable {
     public init() {}
 
@@ -140,8 +95,20 @@ public struct LibraryScreen: View {
     public var onPlayUpNext: (Track) -> Void
     @State private var showTotal = false
     @State private var showUpNext = false
-    @State private var mode: BrowseMode = .songs
-    @State private var browseValue: String?
+    @State private var ownMode: BrowseMode = .songs
+    @State private var ownBrowseValue: String?
+    /// The app can own the browse filter so playback and the status bar use the
+    /// same list that's on screen; otherwise the screen keeps its own.
+    private var externalMode: Binding<BrowseMode>?
+    private var externalBrowseValue: Binding<String?>?
+    private var mode: BrowseMode {
+        get { externalMode?.wrappedValue ?? ownMode }
+        nonmutating set { if let externalMode { externalMode.wrappedValue = newValue } else { ownMode = newValue } }
+    }
+    private var browseValue: String? {
+        get { externalBrowseValue.map(\.wrappedValue) ?? ownBrowseValue }
+        nonmutating set { if let externalBrowseValue { externalBrowseValue.wrappedValue = newValue } else { ownBrowseValue = newValue } }
+    }
 
     public init(
         deviceName: String?,
@@ -200,7 +167,9 @@ public struct LibraryScreen: View {
         onScrub: @escaping (ScrubEvent) -> Void = { _ in },
         total: String = "",
         upNext: [Track] = [],
-        onPlayUpNext: @escaping (Track) -> Void = { _ in }
+        onPlayUpNext: @escaping (Track) -> Void = { _ in },
+        browseMode: Binding<BrowseMode>? = nil,
+        browseValue: Binding<String?>? = nil
     ) {
         self.deviceName = deviceName
         _source = source
@@ -259,12 +228,15 @@ public struct LibraryScreen: View {
         self.total = total
         self.upNext = upNext
         self.onPlayUpNext = onPlayUpNext
+        self.externalMode = browseMode
+        self.externalBrowseValue = browseValue
     }
 
-    private var shownTracks: [Track] {
-        guard let key = mode.key, let browseValue else { return tracks }
-        return tracks.filter { $0[keyPath: key] == browseValue }
-    }
+    /// The chosen album/artist/genre, if it's still one of the choices (a
+    /// search or delete can remove it; then the list shows "All" again).
+    private var activeBrowseValue: String? { mode.activeValue(browseValue, in: tracks) }
+
+    private var shownTracks: [Track] { mode.filter(tracks, value: browseValue) }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -279,6 +251,10 @@ public struct LibraryScreen: View {
             bottomBar
         }
         .ignoresSafeArea(.container, edges: .top)
+        // A filter chosen in Albums/Artists/Genres belongs to the list it was
+        // picked from; carried over it can hide every song in the next one.
+        .onChange(of: source) { _, _ in browseValue = nil }
+        .onChange(of: nowPlaying == nil) { _, stopped in if stopped { showUpNext = false } }
         .background(WindowChrome())
         .background(Color(nsColor: iTunesTheme.chromeBottom))
         .preferredColorScheme(.light)
@@ -411,7 +387,7 @@ public struct LibraryScreen: View {
             onRename: onRenamePlaylist,
             onDeletePlaylist: onDeletePlaylist,
             onEject: onEject
-        )
+        ).playPause(onToggle)
         .frame(width: 180)
         .background(Color(nsColor: iTunesTheme.sourceBackground))
     }
@@ -454,12 +430,7 @@ public struct LibraryScreen: View {
         }
     }
 
-    private var browseChoices: [String] {
-        guard let key = mode.key else { return [] }
-        return Array(Set(tracks.map { $0[keyPath: key] })).sorted {
-            $0.localizedStandardCompare($1) == .orderedAscending
-        }
-    }
+    private var browseChoices: [String] { mode.choices(in: tracks) }
 
     private var songColumn: some View {
         VStack(spacing: 0) {
@@ -467,7 +438,8 @@ public struct LibraryScreen: View {
             HStack(spacing: 0) {
                 if mode != .songs {
                     FilterColumn(title: mode.singular, plural: mode.title, choices: browseChoices,
-                                 selection: browseValue) { browseValue = $0 }
+                                 selection: activeBrowseValue) { browseValue = $0 }
+                        .id(mode) // fresh column (header, "All (n Albums)") per mode
                         .frame(width: 210)
                     Rectangle().fill(Color(nsColor: iTunesTheme.sourceEdge)).frame(width: 1)
                 }
@@ -585,7 +557,7 @@ public struct LibraryScreen: View {
 
 /// The view switcher over the song list. Every mode but Songs adds a column
 /// on the left that narrows the list to one album, artist or genre.
-enum BrowseMode: CaseIterable, Hashable {
+public enum BrowseMode: CaseIterable, Hashable, Sendable {
     case songs, albums, artists, genres
 
     var title: String {
@@ -613,6 +585,26 @@ enum BrowseMode: CaseIterable, Hashable {
         case .artists: return \.artist
         case .genres: return \.genre
         }
+    }
+
+    /// The albums / artists / genres to choose from, sorted like Finder.
+    public func choices(in tracks: [Track]) -> [String] {
+        guard let key else { return [] }
+        return Array(Set(tracks.map { $0[keyPath: key] })).sorted {
+            $0.localizedStandardCompare($1) == .orderedAscending
+        }
+    }
+
+    /// `value` if it still narrows the list (a search or delete can remove it).
+    public func activeValue(_ value: String?, in tracks: [Track]) -> String? {
+        guard let value, let key, tracks.contains(where: { $0[keyPath: key] == value }) else { return nil }
+        return value
+    }
+
+    /// The songs shown for this mode and chosen value.
+    public func filter(_ tracks: [Track], value: String?) -> [Track] {
+        guard let key, let v = activeValue(value, in: tracks) else { return tracks }
+        return tracks.filter { $0[keyPath: key] == v }
     }
 }
 
@@ -719,5 +711,14 @@ struct UpNextList: View {
     static func time(_ ms: UInt32) -> String {
         let s = Int(ms / 1000)
         return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+extension SourceList {
+    /// Space in the sidebar plays/pauses.
+    func playPause(_ action: @escaping () -> Void) -> SourceList {
+        var copy = self
+        copy.onPlayPause = action
+        return copy
     }
 }

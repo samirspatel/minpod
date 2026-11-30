@@ -77,6 +77,15 @@ public enum Hash58 {
         return out
     }
 
+    /// True when `bytes` (a database as read from the iPod) carries the hash58
+    /// that `guid` produces — i.e. this is the right GUID for this iPod.
+    public static func matches(_ bytes: [UInt8], firewireGUID guid: String) -> Bool {
+        guard bytes.count >= 0x6c else { return false }
+        var work = bytes
+        guard (try? writeHash(into: &work, firewireGUID: guid)) != nil else { return false }
+        return work[offHash58..<offHash58 + 20] == bytes[offHash58..<offHash58 + 20]
+    }
+
     /// Compute and write the hash58 into a serialized iTunesDB buffer in place.
     /// Zeroes db_id/unk_0x32/hash58 only for the calculation, then restores the
     /// preserved db_id/unk_0x32 (matching iTunes/libgpod behavior).
@@ -106,6 +115,7 @@ public enum ChecksumError: Error, CustomStringConvertible {
     case badGUID(String)
     case missingGUID
     case unsupported(String)
+    case guidMismatch
 
     public var description: String {
         switch self {
@@ -113,6 +123,8 @@ public enum ChecksumError: Error, CustomStringConvertible {
         case .badGUID(let g): return "Invalid FireWire GUID: \(g)"
         case .missingGUID: return "Device FireWire GUID is unknown; cannot compute checksum"
         case .unsupported(let s): return "Unsupported checksum scheme: \(s)"
+        case .guidMismatch:
+            return "Minpod couldn't confirm this iPod's identity, so it won't write to it (writing with the wrong ID would make the iPod show an empty library). Unplug other iPods and try again."
         }
     }
 }

@@ -102,7 +102,10 @@ enum TrackBuilder {
         mhit.setU32(at: MHIT.trackTotal, meta.trackTotal)
         mhit.setU32(at: MHIT.year, meta.year)
         mhit.setU32(at: MHIT.bitrate, meta.bitrate)
-        mhit.setU32(at: MHIT.sampleRate32, meta.sampleRate << 16)
+        resetInheritedFields(mhit, fileExtension: meta.fileExtension)
+        // Stored as rate << 16 in 32 bits; anything above 65535 Hz would wrap
+        // (callers convert hi-res audio to 44.1 kHz first).
+        mhit.setU32(at: MHIT.sampleRate32, min(meta.sampleRate, 65535) << 16)
         mhit.setU32(at: MHIT.sampleRate2, Float(meta.sampleRate).bitPattern) // must match
         mhit.setU32(at: MHIT.soundCheck, 0) // no sound-check data of our own
         // Total samples the iPod plays — cloning the template's value made songs
@@ -124,9 +127,12 @@ enum TrackBuilder {
             mhit.setU16(at: 0x7E, 0xFFFF)              // matches iTunes "has art"
             mhit.setU32(at: MHIT.artworkSize, artSize) // original cover byte size
             mhit.setU8(at: MHIT.hasArtwork, 1)
-            // mhii_link is set after the ArtworkDB assigns the image_id.
+            // mhii_link is set after the ArtworkDB assigns the image_id; until
+            // then it must not point at the template's cover.
+            mhit.setU32(at: MHIT.mhiiLink, 0)
         } else {
             mhit.setU16(at: MHIT.artworkCount, 0)
+            mhit.setU16(at: 0x7E, 0)
             mhit.setU32(at: MHIT.artworkSize, 0)
             mhit.setU8(at: MHIT.hasArtwork, 0)
             mhit.setU32(at: MHIT.mhiiLink, 0)
@@ -135,6 +141,55 @@ enum TrackBuilder {
         // the new unique id. A 64-bit id won't collide coincidentally elsewhere.
         replaceDbid(in: mhit, from: templateDbid, to: dbid)
         return mhit
+    }
+
+    /// The template is some other song on the iPod. Clear everything about *that*
+    /// song that isn't overwritten above — otherwise a new song can inherit its
+    /// rating, start/stop times, podcast/video media type, compilation flag,
+    /// play history and so on. Offsets follow libgpod's mhit layout; writes past
+    /// a shorter (older) header are ignored by Chunk.
+    static func resetInheritedFields(_ mhit: Chunk, fileExtension ext: String) {
+        let isMP3 = ext.lowercased() == "mp3"
+        mhit.setU32(at: 0x18, fileTypeMarker(ext))  // "MP3 " / "M4A " …
+        mhit.setU8(at: 0x1C, 0)                      // type1 (VBR flag)
+        mhit.setU8(at: 0x1D, isMP3 ? 1 : 0)          // type2: 1 for MP3
+        mhit.setU8(at: 0x1E, 0)                      // compilation
+        mhit.setU8(at: 0x1F, 0)                      // rating
+        mhit.setU32(at: 0x40, 0)                     // volume adjustment
+        mhit.setU32(at: 0x44, 0)                     // start time
+        mhit.setU32(at: 0x48, 0)                     // stop time
+        mhit.setU32(at: 0x5C, 0)                     // disc number
+        mhit.setU32(at: 0x60, 0)                     // disc count
+        mhit.setU32(at: 0x64, 0)                     // DRM user id
+        mhit.setU8(at: 0x78, 0)                      // checked (0 = checked)
+        mhit.setU8(at: 0x79, 0)                      // app rating
+        mhit.setU16(at: 0x7A, 0)                     // BPM
+        mhit.setU32(at: 0x8C, 0)                     // release date
+        mhit.setU32(at: 0x9C, 0)                     // skip count
+        mhit.setU32(at: 0xA0, 0)                     // last skipped
+        mhit.setU8(at: 0xA5, 0)                      // skip when shuffling
+        mhit.setU8(at: 0xA6, 0)                      // remember position
+        mhit.setU8(at: 0xA7, 0)                      // podcast flag
+        mhit.setU8(at: 0xB0, 0)                      // lyrics flag
+        mhit.setU8(at: 0xB1, 0)                      // movie flag
+        mhit.setU8(at: 0xB2, 0)                      // played/unplayed mark
+        mhit.setU32(at: 0xD0, 1)                     // media type: audio
+        mhit.setU32(at: 0xD4, 0)                     // season
+        mhit.setU32(at: 0xD8, 0)                     // episode
+        mhit.setU32(at: MHIT.mhiiLink, 0)            // artwork link (set later if any)
+    }
+
+    /// iTunes stores the file type as four ASCII bytes, read little-endian.
+    static func fileTypeMarker(_ ext: String) -> UInt32 {
+        let tag: String
+        switch ext.lowercased() {
+        case "mp3": tag = "MP3 "
+        case "m4b": tag = "M4B "
+        case "wav": tag = "WAV "
+        case "aif", "aiff": tag = "AIFF"
+        default: tag = "M4A "
+        }
+        return tag.utf8.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
     }
 
     /// Overwrite every 4-byte-aligned 64-bit occurrence of `from` with `to`.

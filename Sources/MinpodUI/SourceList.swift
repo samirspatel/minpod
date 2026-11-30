@@ -14,6 +14,8 @@ public struct SourceList: NSViewRepresentable {
     public var onRename: (UInt64) -> Void
     public var onDeletePlaylist: (UInt64) -> Void
     public var onEject: () -> Void
+    /// Space in the sidebar plays/pauses, as it does anywhere in iTunes.
+    public var onPlayPause: () -> Void = {}
 
     public init(
         deviceName: String?,
@@ -82,7 +84,10 @@ public struct SourceList: NSViewRepresentable {
             coord.rows = rows
             coord.deviceName = name
             coord.connected = deviceName != nil
-            coord.table?.reloadData()
+            // reloadData keeps the selected *index*, which now points at a
+            // different item when playlists are added or removed. Don't let
+            // that leak into the app; reselect the item that's really chosen.
+            coord.reload()
         }
         coord.enabled = enabled
         coord.applySelection(selection.wrappedValue)
@@ -109,6 +114,15 @@ public struct SourceList: NSViewRepresentable {
 
         init(parent: SourceList) { self.parent = parent }
 
+        func reload() {
+            guard let table else { return }
+            applyingSelection = true
+            table.reloadData()
+            applyingSelection = false
+            applySelection(parent.selection.wrappedValue)
+            refreshRowFocus(in: table)
+        }
+
         func applySelection(_ item: SourceItem) {
             guard let table, !applyingSelection else { return }
             let index: Int? = {
@@ -121,10 +135,13 @@ public struct SourceList: NSViewRepresentable {
                     }
                 }
             }()
-            guard let index, table.selectedRow != index else { return }
+            // An item that's gone (a deleted playlist) falls back to the library row.
+            let target = index ?? rows.firstIndex(of: .music)
+            guard let target, table.selectedRowIndexes != IndexSet(integer: target) else { return }
             applyingSelection = true
-            table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            table.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false)
             applyingSelection = false
+            refreshRowFocus(in: table)
         }
 
         @objc func doubleClicked(_ sender: Any?) {
@@ -169,12 +186,21 @@ public struct SourceList: NSViewRepresentable {
             return view
         }
 
+        public func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
+            guard enabled else { return tableView.selectedRowIndexes }
+            let allowed = proposed.filteredIndexSet { rows.indices.contains($0) && !rows[$0].isHeader }
+            return allowed.isEmpty ? tableView.selectedRowIndexes : allowed
+        }
+
         public func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
             guard enabled, rows.indices.contains(row) else { return false }
             return !rows[row].isHeader
         }
 
         public func tableViewSelectionDidChange(_ notification: Notification) {
+            // The highlight is drawn by SourceRowView (AppKit's is off), and
+            // AppKit doesn't repaint the row that lost the selection.
+            if let table { refreshRowFocus(in: table) }
             guard !applyingSelection, let table, rows.indices.contains(table.selectedRow) else { return }
             let item: SourceItem?
             switch rows[table.selectedRow] {
@@ -282,6 +308,12 @@ final class SourceTableView: NSTableView {
     }
 
     override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.charactersIgnoringModifiers == " ",
+           flags.isDisjoint(with: [.command, .option, .control, .shift]) {
+            if !event.isARepeat { (dataSource as? SourceList.Coordinator)?.parent.onPlayPause() }
+            return
+        }
         if event.keyCode == 51 || event.keyCode == 117 {
             guard let coord = dataSource as? SourceList.Coordinator,
                   selectedRow >= 0, coord.rows.indices.contains(selectedRow),
@@ -343,6 +375,28 @@ final class SourceRowView: NSTableRowView {
     }
 
     override func drawSelection(in dirtyRect: NSRect) {}
+
+    override var isSelected: Bool {
+        didSet {
+            guard isSelected != oldValue else { return }
+            needsDisplay = true
+            syncCells()
+        }
+    }
+
+    override func viewWillDraw() {
+        syncCells()
+        super.viewWillDraw()
+    }
+
+    private func syncCells() {
+        let style = interiorBackgroundStyle
+        for column in 0..<numberOfColumns {
+            if let cell = view(atColumn: column) as? NSTableCellView, cell.backgroundStyle != style {
+                cell.backgroundStyle = style
+            }
+        }
+    }
 }
 
 /// 16-point sidebar icons.

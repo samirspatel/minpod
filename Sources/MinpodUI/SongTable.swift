@@ -117,13 +117,13 @@ public struct SongTable: NSViewRepresentable {
 
         let columns: [(String, String, CGFloat, NSTextAlignment)] = [
             ("check", "", 24, .center),
-            ("title", "Name", 200, .left),
+            ("title", "Name", 175, .left),
             ("time", "Time", 52, .right),
-            ("artist", "Artist", 140, .left),
-            ("album", "Album", 150, .left),
-            ("genre", "Genre", 90, .left),
-            ("rating", "My Rating", 80, .left),
-            ("plays", "Play Count", 70, .right),
+            ("artist", "Artist", 120, .left),
+            ("album", "Album", 130, .left),
+            ("genre", "Genre", 80, .left),
+            ("rating", "My Rating", 72, .left),
+            ("plays", "Play Count", 64, .right),
         ]
         for (key, title, width, align) in columns {
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(key))
@@ -194,12 +194,18 @@ public struct SongTable: NSViewRepresentable {
 
         let uncheckedNow = unchecked.wrappedValue
         let changed = coord.tracks != tracks || coord.nowPlaying != nowPlaying || coord.shownUnchecked != uncheckedNow
+        // reloadData clears the selection, so remember it by song (using the
+        // rows as they were) and put it back afterwards.
+        let kept = changed ? coord.selectionSnapshot() : nil
         coord.tracks = tracks
         coord.nowPlaying = nowPlaying
         coord.shownUnchecked = uncheckedNow
         coord.enabled = enabled
         emptyMessageUpdate(coord)
-        if changed { table.reloadData() }
+        if changed {
+            table.reloadData()
+            if let kept { coord.restore(kept) }
+        }
         coord.applySelection(selection.wrappedValue)
         coord.applySort(key: sortKey, ascending: sortAscending, table: table)
         coord.empty?.frame = scroll.bounds
@@ -221,10 +227,45 @@ public struct SongTable: NSViewRepresentable {
         let promises = TrackPromiseDelegate()
         private var applyingSelection = false
         private var applyingSort = false
-        /// The table just changed its own selection. SwiftUI echoes that change
-        /// back through updateNSView; applying it again resets the keyboard
-        /// anchor and the next arrow key highlights a whole range.
-        private var selectionCameFromTable = false
+        /// When the table changes its selection it writes the new value to the
+        /// binding; until SwiftUI catches up, an update can still carry the
+        /// value from *before* that write. Remember it so it's not re-applied.
+        private var staleBinding: Set<UInt32>?
+
+        struct SelectionSnapshot {
+            var ids: Set<UInt32>
+            var anchor: UInt32?
+            var lead: UInt32?
+        }
+
+        func selectionSnapshot() -> SelectionSnapshot? {
+            guard let table else { return nil }
+            func id(at row: Int) -> UInt32? { tracks.indices.contains(row) ? tracks[row].id : nil }
+            return SelectionSnapshot(ids: selectedIDs(), anchor: id(at: table.selectionAnchor), lead: id(at: table.selectionLead))
+        }
+
+        /// Reselect the same songs after a reload, keeping the Shift-anchor.
+        /// Songs that are no longer listed (deleted, filtered out) drop out of
+        /// the selection, and the app is told so it doesn't act on hidden songs.
+        func restore(_ snap: SelectionSnapshot) {
+            guard let table else { return }
+            let rowOf = Dictionary(tracks.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+            let rows = IndexSet(snap.ids.compactMap { rowOf[$0] })
+            applyingSelection = true
+            table.selectRowIndexes(rows, byExtendingSelection: false)
+            if let a = snap.anchor.flatMap({ rowOf[$0] }) { table.selectionAnchor = a }
+            if let l = snap.lead.flatMap({ rowOf[$0] }) { table.selectionLead = l }
+            applyingSelection = false
+            refreshRowFocus(in: table)
+            let visible = selectedIDs()
+            if visible != snap.ids {
+                // Defer: this runs inside a SwiftUI update.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.parent.selection.wrappedValue == snap.ids else { return }
+                    self.parent.selection.wrappedValue = visible
+                }
+            }
+        }
 
         init(parent: SongTable) { self.parent = parent }
 
@@ -238,18 +279,15 @@ public struct SongTable: NSViewRepresentable {
         }
 
         func applySelection(_ ids: Set<UInt32>) {
-            if selectionCameFromTable {
-                selectionCameFromTable = false
-                return
-            }
             guard let table, !applyingSelection else { return }
-            if selectedIDs() == ids { return }
-            // Keyboard navigation owns the highlight while the list is focused.
-            // Pushing a stale SwiftUI selection back into the table turns the
-            // next arrow key into a range selection.
-            if table.window?.firstResponder === table, !selectedIDs().isEmpty {
+            let current = selectedIDs()
+            if current == ids {
+                staleBinding = nil
                 return
             }
+            // The value from before our own write: SwiftUI hasn't caught up yet.
+            if let stale = staleBinding, stale == ids { return }
+            staleBinding = nil
             applyingSelection = true
             var indexes = IndexSet()
             for (i, track) in tracks.enumerated() where ids.contains(track.id) {
@@ -286,21 +324,23 @@ public struct SongTable: NSViewRepresentable {
             parent.onPlay(tracks[table.clickedRow])
         }
 
+        /// Clicking a checkbox toggles just that song and leaves the selection
+        /// alone, as in iTunes.
         func toggleCheck(row: Int) {
-            guard tracks.indices.contains(row), let table else { return }
-            if !table.selectedRowIndexes.contains(row) {
-                table.selectionAnchor = row
-                table.selectionLead = row
-                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            }
+            guard tracks.indices.contains(row) else { return }
             let id = tracks[row].id
-            let ids = selectedIDs()
             var set = parent.unchecked.wrappedValue
-            if set.contains(id) {
-                set.subtract(ids)
-            } else {
-                set.formUnion(ids)
-            }
+            if set.contains(id) { set.remove(id) } else { set.insert(id) }
+            parent.unchecked.wrappedValue = set
+        }
+
+        /// Check or uncheck every selected song: "Uncheck" when any of them is
+        /// checked (the same rule as the menu title), otherwise "Check".
+        func toggleCheckSelection() {
+            let ids = selectedIDs()
+            guard !ids.isEmpty else { return }
+            var set = parent.unchecked.wrappedValue
+            if ids.contains(where: { !set.contains($0) }) { set.formUnion(ids) } else { set.subtract(ids) }
             parent.unchecked.wrappedValue = set
         }
 
@@ -363,8 +403,9 @@ public struct SongTable: NSViewRepresentable {
             if let table { refreshRowFocus(in: table) }
             guard !applyingSelection else { return }
             let ids = selectedIDs()
-            if ids != parent.selection.wrappedValue {
-                selectionCameFromTable = true
+            let previous = parent.selection.wrappedValue
+            if ids != previous {
+                staleBinding = previous
                 parent.selection.wrappedValue = ids
             }
         }
@@ -562,7 +603,11 @@ final class SongTableView: NSTableView {
         observeKeyWindow(self, selector: #selector(refreshFocusLook))
     }
 
-    @objc func refreshFocusLook() { refreshRowFocus(in: self) }
+    @objc func refreshFocusLook() {
+        // A key-up can go to another app (⌘-Tab) or a sheet; don't keep scrubbing.
+        if window?.isKeyWindow != true { scrubber.end() }
+        refreshRowFocus(in: self)
+    }
 
     /// iTunes keeps the blue stripes running below the last song.
     override func drawBackground(inClipRect clipRect: NSRect) {
@@ -614,11 +659,16 @@ final class SongTableView: NSTableView {
             moveSelection(down: event.keyCode == 125, extending: flags.contains(.shift))
             return
         }
-        if chars == " " && flags.isEmpty {
+        let plain = flags.isDisjoint(with: [.command, .option, .control, .shift])
+        // Holding Space, Return or Delete shouldn't fire over and over.
+        if event.isARepeat, chars == " " || chars == "\r" || chars == "\u{3}" || event.keyCode == 51 || event.keyCode == 117 {
+            return
+        }
+        if chars == " " && plain {
             onToggle?()
             return
         }
-        if (chars == "\r" || chars == "\u{3}") && flags.isEmpty {
+        if (chars == "\r" || chars == "\u{3}") && plain {
             onPlaySelection?()
             return
         }
@@ -756,8 +806,7 @@ extension SongTable.Coordinator {
 
     @objc func menuPlay() { table?.onPlaySelection?() }
     @objc func menuToggleCheck() {
-        guard let row = table?.selectedRowIndexes.first else { return }
-        toggleCheck(row: row)
+        toggleCheckSelection()
     }
     @objc func menuGetInfo() { table?.onGetInfo?() }
     @objc func menuArtwork() {

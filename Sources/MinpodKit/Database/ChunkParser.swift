@@ -43,7 +43,8 @@ public struct ChunkParser {
             let count = Int(le32(bytes, pos + 8))
             var childPos = pos + headerLen
             var children: [Chunk] = []
-            children.reserveCapacity(count)
+            // The count comes from the file; don't trust it for an allocation.
+            children.reserveCapacity(min(count, max(0, (bytes.count - childPos) / 12)))
             for _ in 0..<count {
                 guard looksLikeChunk(at: childPos) else { break }
                 children.append(try parseChunk(&childPos))

@@ -16,13 +16,17 @@ public struct AudioMetadata: Sendable {
     public var fileSize: UInt32
     public var fileExtension: String
     public var artworkData: Data?   // embedded cover image bytes (JPEG/PNG), if any
+    /// The file has an audio track with a real length — i.e. it will play.
+    public var isPlayable: Bool = false
 
     /// Audio extensions an iPod classic / nano / video can play.
     public static let supportedExtensions: Set<String> = ["mp3", "m4a", "aac", "aif", "aiff", "wav", "m4b", "alac"]
 
     public static func read(url: URL) async -> AudioMetadata {
         let ext = url.pathExtension.lowercased()
-        let fileSize = (try? UInt32(FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int ?? 0)) ?? 0
+        // iTunesDB stores sizes as 32 bits; clamp rather than trap on files over 4 GB.
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        let fileSize = UInt32(clamping: bytes)
         let fallbackTitle = url.deletingPathExtension().lastPathComponent
 
         var meta = AudioMetadata(
@@ -36,7 +40,7 @@ public struct AudioMetadata: Sendable {
 
         if let duration = try? await asset.load(.duration) {
             let seconds = CMTimeGetSeconds(duration)
-            if seconds.isFinite && seconds > 0 { meta.durationMS = UInt32(seconds * 1000) }
+            if seconds.isFinite && seconds > 0 { meta.durationMS = UInt32(clamping: Int64(seconds * 1000)) }
         }
 
         if let items = try? await asset.load(.metadata) {
@@ -58,8 +62,9 @@ public struct AudioMetadata: Sendable {
         }
 
         if let track = try? await asset.loadTracks(withMediaType: .audio).first {
+            meta.isPlayable = meta.durationMS > 0
             if let rate = try? await track.load(.estimatedDataRate), rate > 0 {
-                meta.bitrate = UInt32(rate / 1000.0)
+                meta.bitrate = UInt32(clamping: Int64(rate / 1000.0))
             }
             if let descs = try? await track.load(.formatDescriptions),
                let desc = descs.first {
@@ -71,7 +76,7 @@ public struct AudioMetadata: Sendable {
 
         // Derive bitrate if the container didn't report one.
         if meta.bitrate == 0, meta.durationMS > 0 {
-            meta.bitrate = UInt32((Double(fileSize) * 8.0) / (Double(meta.durationMS) / 1000.0) / 1000.0)
+            meta.bitrate = UInt32(clamping: Int64((Double(fileSize) * 8.0) / (Double(meta.durationMS) / 1000.0) / 1000.0))
         }
         return meta
     }

@@ -13,6 +13,22 @@ private enum PendingDelete: Identifiable {
     }
 }
 
+/// Caches the sorted, filtered list so a playback tick (4×/s) doesn't re-sort
+/// the whole library. Recomputed only when one of its inputs changes.
+@MainActor
+final class ListCache {
+    private var key: AnyHashable?
+    private var value: [Track] = []
+
+    func list(key: AnyHashable, compute: () -> [Track]) -> [Track] {
+        if key != self.key {
+            value = compute()
+            self.key = key
+        }
+        return value
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @State private var search = ""
@@ -26,6 +42,9 @@ struct ContentView: View {
     @State private var playlistPendingDelete: UInt64?
     @State private var editingTrack: Track?
     @State private var nameSheet: NameSheet?
+    @State private var browseMode: BrowseMode = .songs
+    @State private var browseValue: String?
+    @State private var cache = ListCache()
 
     private var playlistTracks: [Track] {
         guard case .playlist(let id) = source,
@@ -43,29 +62,53 @@ struct ContentView: View {
         }
     }
 
+    private struct ListKey: Hashable {
+        var library: Int
+        var source: SourceItem
+        var search: String
+        var sortKey: String?
+        var ascending: Bool
+    }
+
+    /// Source + search + sort: what the song list is built from.
     private var displayed: [Track] {
-        SongSort.apply(filtered, key: sortKey, ascending: sortAscending)
-    }
-
-    private var summary: String {
-        let selected = displayed.filter { selection.contains($0.id) }
-        if !selected.isEmpty {
-            return LibrarySummary.selectionLine(selected: selected, total: displayed.count)
+        cache.list(key: ListKey(library: model.libraryVersion, source: source, search: search,
+                                sortKey: sortKey, ascending: sortAscending)) {
+            SongSort.apply(filtered, key: sortKey, ascending: sortAscending)
         }
-        return LibrarySummary.libraryLine(tracks: displayed)
     }
 
-    private var emptyMessage: String {
+    /// What's actually on screen (after the Albums/Artists/Genres filter).
+    /// Playback, Up Next, the status bar and Get Info all use this.
+    private func visible(_ displayed: [Track]) -> [Track] {
+        browseMode.filter(displayed, value: browseValue)
+    }
+
+    private func summary(_ shown: [Track]) -> String {
+        let selected = shown.filter { selection.contains($0.id) }
+        if !selected.isEmpty {
+            return LibrarySummary.selectionLine(selected: selected, total: shown.count)
+        }
+        return LibrarySummary.libraryLine(tracks: shown)
+    }
+
+    private func emptyMessage(_ shown: [Track]) -> String {
         if model.device == nil {
             return "Connect an iPod to begin.\nEnable disk use, then drag songs onto the list."
         }
         if model.isBusy && model.tracks.isEmpty { return "Reading library…" }
-        if !search.isEmpty && displayed.isEmpty { return "No songs match your search." }
-        if case .playlist = source, displayed.isEmpty {
+        if !search.isEmpty && shown.isEmpty { return "No songs match your search." }
+        if case .playlist = source, shown.isEmpty {
             return "This playlist is empty.\nDrag songs here."
         }
-        if displayed.isEmpty { return "No songs.\nDrag songs here to add them." }
+        if shown.isEmpty { return "No songs.\nDrag songs here to add them." }
         return ""
+    }
+
+    /// The play queue starting from `track`: the checked songs on screen, plus
+    /// `track` itself even if it's unchecked (you chose it).
+    private func queue(startingAt track: Track, in shown: [Track]) -> [Track] {
+        shown.filter { !unchecked.contains($0.id) || $0.id == track.id }
     }
 
     /// "Artist — Album" under the title in the LCD, as iTunes 11 shows it.
@@ -89,13 +132,16 @@ struct ContentView: View {
     }
 
     var body: some View {
+        let list = displayed
+        let shown = visible(list)
+        let cap = capacity
         LibraryScreen(
             deviceName: model.device?.displayName,
             source: $source,
             selection: $selection,
             search: $search,
             playlists: model.playlists,
-            tracks: displayed,
+            tracks: list,
             sortKey: sortKey,
             sortAscending: sortAscending,
             nowPlaying: model.nowPlaying,
@@ -107,15 +153,15 @@ struct ContentView: View {
             nowArtist: nowSubtitle ?? (model.device == nil
                 ? "No iPod connected"
                 : LibrarySummary.countPhrase(model.tracks.count, "song", "songs")),
-            summary: summary,
+            summary: summary(shown),
             notice: model.notice,
             isBusy: model.isBusy,
             interactionsEnabled: model.device != nil && !model.isBusy,
-            audioBytes: capacity.audio,
-            otherBytes: capacity.other,
-            freeBytes: capacity.free,
+            audioBytes: cap.audio,
+            otherBytes: cap.other,
+            freeBytes: cap.free,
             showCapacity: model.device != nil && model.volumeTotal > 0,
-            emptyMessage: emptyMessage,
+            emptyMessage: emptyMessage(shown),
             fileURL: { model.fileURL(for: $0) },
             onSort: { key, ascending in
                 sortKey = key
@@ -138,13 +184,17 @@ struct ContentView: View {
             },
             onDeletePlaylist: { playlistPendingDelete = $0 },
             onPlay: { track in
-                var queue = displayed.filter { !unchecked.contains($0.id) }
-                if queue.isEmpty || unchecked.contains(track.id) { queue = [track] }
-                model.play(track: track, queue: queue)
+                model.play(track: track, queue: queue(startingAt: track, in: shown))
             },
             onToggle: {
-                let queue = displayed.filter { !unchecked.contains($0.id) }
-                model.togglePlayback(queue: queue.isEmpty ? displayed : queue, selected: selection)
+                // A selected song plays even if it's unchecked; otherwise the
+                // checked songs (all of them if every song is unchecked).
+                if let start = shown.first(where: { selection.contains($0.id) }) {
+                    model.togglePlayback(queue: queue(startingAt: start, in: shown), selected: [start.id])
+                } else {
+                    let checked = shown.filter { !unchecked.contains($0.id) }
+                    model.togglePlayback(queue: checked.isEmpty ? shown : checked, selected: [])
+                }
             },
             onPrevious: { model.previousTrack() },
             onNext: { model.nextTrack() },
@@ -162,10 +212,25 @@ struct ContentView: View {
             onScrub: { model.scrub($0) },
             total: clock(model.playDuration),
             upNext: model.nowPlaying == nil ? [] : model.upNext,
-            onPlayUpNext: { model.playFromUpNext($0.id) }
+            onPlayUpNext: { model.playFromUpNext($0.id) },
+            browseMode: $browseMode,
+            browseValue: $browseValue
         )
         .frame(minWidth: 920, minHeight: 540)
         .onChange(of: source) { _, _ in selection = [] }
+        .onChange(of: model.device?.mountPoint) { _, _ in
+            // Track ids restart on every iPod; don't carry these to another one.
+            selection = []
+            unchecked = []
+            source = .library
+            search = ""
+        }
+        .onChange(of: model.libraryVersion) { _, _ in
+            // Forget songs that are gone (ids can be reused by new songs).
+            let ids = Set(model.tracks.map(\.id))
+            if !unchecked.isSubset(of: ids) { unchecked.formIntersection(ids) }
+            if !selection.isSubset(of: ids) { selection.formIntersection(ids) }
+        }
         .task(id: model.nowPlaying) {
             // Load the playing song's embedded cover for the LCD.
             nowArtwork = nil
@@ -179,7 +244,7 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .minpodGetInfo)) { _ in openInfo() }
         .onReceive(NotificationCenter.default.publisher(for: .minpodNewPlaylist)) { _ in
-            if model.device != nil { nameSheet = .create }
+            if model.device != nil, !model.isBusy, editingTrack == nil { nameSheet = .create }
         }
         .sheet(item: $nameSheet) { kind in nameSheetView(kind) }
         .sheet(item: $editingTrack) { track in
@@ -241,6 +306,7 @@ struct ContentView: View {
     }
 
     private func performDelete() {
+        let busy = model.isBusy
         switch pendingDelete {
         case .library(let ids):
             model.remove(ids: ids)
@@ -249,13 +315,16 @@ struct ContentView: View {
         case nil:
             break
         }
-        selection = []
+        if !busy { selection = [] }
         pendingDelete = nil
     }
 
+    /// Get Info for the one selected song that's on screen.
     private func openInfo() {
-        guard selection.count == 1, let track = model.tracks.first(where: { $0.id == selection.first }) else { return }
-        editingTrack = track
+        guard model.device != nil, !model.isBusy, nameSheet == nil else { return }
+        let onScreen = visible(displayed).filter { selection.contains($0.id) }
+        guard onScreen.count == 1 else { return }
+        editingTrack = onScreen[0]
     }
 
     private func clock(_ t: TimeInterval) -> String {

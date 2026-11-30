@@ -617,9 +617,9 @@ if args.first == "track-fields" {
         print("id    len(ms)  size      start  stop   vol    scheck  bitrate sr     mtype  title")
         for m in db.trackChunks {
             let id = m.u32(at: 16)
-            let len = m.u32(at: 0x28), size = m.u32(at: 0x24)
-            let start = m.u32(at: 0x44), stop = m.u32(at: 0x48)
-            let vol = Int32(bitPattern: m.u32(at: 0x40)), scheck = m.u32(at: 0x4C)
+            let len = m.u32(at: 0x28)
+            let stop = m.u32(at: 0x48)
+            let scheck = m.u32(at: 0x4C)
             let bitrate = m.u32(at: 0x38), sr = m.u32(at: 0x3C) >> 16
             let mtype = m.u32(at: 0xD0)
             let sr2 = Float(bitPattern: m.u32(at: 0x88))
@@ -808,7 +808,7 @@ if args.first == "art-test" {
         print("ArtworkDB images now: \(images), round-trip: \(ChunkSerializer().serialize(aw) == [UInt8](try Data(contentsOf: dev.controlDir.appendingPathComponent("Artwork/ArtworkDB"))) ? "PASS" : "FAIL")")
         for f in ["F1055_1.ithmb","F1060_1.ithmb","F1061_1.ithmb"] {
             let s = (try? FileManager.default.attributesOfItem(atPath: dev.controlDir.appendingPathComponent("Artwork/\(f)").path)[.size] as? Int) ?? 0
-            print("  \(f): \(s ?? 0) bytes")
+            print("  \(f): \(s) bytes")
         }
         verifyHash58(try ITunesDB.read(from: dev), guid: dev.firewireGUID ?? "")
     } catch { print("ERROR: \(error)") }
