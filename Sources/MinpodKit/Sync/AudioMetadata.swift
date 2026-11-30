@@ -19,8 +19,8 @@ public struct AudioMetadata: Sendable {
     /// The file has an audio track with a real length — i.e. it will play.
     public var isPlayable: Bool = false
 
-    /// Audio extensions an iPod classic / nano / video can play.
-    public static let supportedExtensions: Set<String> = ["mp3", "m4a", "aac", "aif", "aiff", "wav", "m4b", "alac"]
+    /// Audio extensions an iPod classic / nano / video can play natively.
+    public static let supportedExtensions: Set<String> = ["mp3", "m4a", "aac", "aif", "aiff", "wav", "m4b"]
 
     public static func read(url: URL) async -> AudioMetadata {
         let ext = url.pathExtension.lowercased()

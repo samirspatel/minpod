@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 import MinpodKit
 
-/// Song list that drags files out to the Finder and accepts files dropped onto it.
+/// Song list that supports bi-directional drag & drop (between Local Music,
+/// iPod, iPod playlists, and Finder) and iTunes 11 keyboard navigation.
 public struct SongTable: NSViewRepresentable {
     public var tracks: [Track]
     public var selection: Binding<Set<UInt32>>
@@ -18,9 +19,15 @@ public struct SongTable: NSViewRepresentable {
     public var onRate: (UInt32, Int) -> Void
     public var onGetInfo: (Track) -> Void
     public var inPlaylist: Bool
+    public var isLocalSource: Bool
+    public var deviceName: String?
     public var onRemove: (Set<UInt32>) -> Void
     public var onDeleteFromDevice: (Set<UInt32>) -> Void
     public var onExport: (Set<UInt32>) -> Void
+    public var onCopyToLocalMusic: (Set<UInt32>) -> Void
+    public var onCopyToDevice: ([URL], UInt64?) -> Void
+    public var onNewPlaylistWithFiles: ([URL]) -> Void
+    public var onRevealInFinder: (Track) -> Void
     public var onReencode: (Set<UInt32>) -> Void
     public var onArtwork: (UInt32) -> Void
     public var onAddToPlaylist: (UInt64, [UInt32]) -> Void
@@ -29,6 +36,7 @@ public struct SongTable: NSViewRepresentable {
     public var onToggle: () -> Void
     public var unchecked: Binding<Set<UInt32>>
     public var onScrub: (ScrubEvent) -> Void
+    public var onTransferProgress: (@Sendable (TransferProgress?) -> Void)?
 
     public init(
         tracks: [Track],
@@ -45,9 +53,15 @@ public struct SongTable: NSViewRepresentable {
         onRate: @escaping (UInt32, Int) -> Void,
         onGetInfo: @escaping (Track) -> Void,
         inPlaylist: Bool,
+        isLocalSource: Bool = false,
+        deviceName: String? = nil,
         onRemove: @escaping (Set<UInt32>) -> Void,
         onDeleteFromDevice: @escaping (Set<UInt32>) -> Void,
         onExport: @escaping (Set<UInt32>) -> Void,
+        onCopyToLocalMusic: @escaping (Set<UInt32>) -> Void = { _ in },
+        onCopyToDevice: @escaping ([URL], UInt64?) -> Void = { _, _ in },
+        onNewPlaylistWithFiles: @escaping ([URL]) -> Void = { _ in },
+        onRevealInFinder: @escaping (Track) -> Void = { _ in },
         onReencode: @escaping (Set<UInt32>) -> Void,
         onArtwork: @escaping (UInt32) -> Void,
         onAddToPlaylist: @escaping (UInt64, [UInt32]) -> Void,
@@ -55,7 +69,8 @@ public struct SongTable: NSViewRepresentable {
         onPlay: @escaping (Track) -> Void,
         onToggle: @escaping () -> Void,
         unchecked: Binding<Set<UInt32>>,
-        onScrub: @escaping (ScrubEvent) -> Void = { _ in }
+        onScrub: @escaping (ScrubEvent) -> Void = { _ in },
+        onTransferProgress: (@Sendable (TransferProgress?) -> Void)? = nil
     ) {
         self.tracks = tracks
         self.selection = selection
@@ -71,9 +86,15 @@ public struct SongTable: NSViewRepresentable {
         self.onRate = onRate
         self.onGetInfo = onGetInfo
         self.inPlaylist = inPlaylist
+        self.isLocalSource = isLocalSource
+        self.deviceName = deviceName
         self.onRemove = onRemove
         self.onDeleteFromDevice = onDeleteFromDevice
         self.onExport = onExport
+        self.onCopyToLocalMusic = onCopyToLocalMusic
+        self.onCopyToDevice = onCopyToDevice
+        self.onNewPlaylistWithFiles = onNewPlaylistWithFiles
+        self.onRevealInFinder = onRevealInFinder
         self.onReencode = onReencode
         self.onArtwork = onArtwork
         self.onAddToPlaylist = onAddToPlaylist
@@ -82,6 +103,7 @@ public struct SongTable: NSViewRepresentable {
         self.onToggle = onToggle
         self.unchecked = unchecked
         self.onScrub = onScrub
+        self.onTransferProgress = onTransferProgress
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -107,7 +129,7 @@ public struct SongTable: NSViewRepresentable {
         table.headerView = NSTableHeaderView()
         table.setDraggingSourceOperationMask(.copy, forLocal: true)
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
-        table.registerForDraggedTypes([.fileURL, DragPasteboard.filenames, DragPasteboard.trackID])
+        table.registerForDraggedTypes([.fileURL, DragPasteboard.filenames, DragPasteboard.trackID, DragPasteboard.localFile])
         table.draggingDestinationFeedbackStyle = .regular
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
@@ -154,7 +176,7 @@ public struct SongTable: NSViewRepresentable {
         scroll.documentView = table
         installAquaScrollers(scroll, horizontal: true)
 
-        let empty = EmptyMessageView(frame: scroll.bounds)
+        let empty = EmptyMessageView(frame: scroll.contentView.frame)
         scroll.emptyMessage = empty
         empty.autoresizingMask = [.width, .height]
         scroll.addSubview(empty, positioned: .above, relativeTo: nil)
@@ -165,6 +187,7 @@ public struct SongTable: NSViewRepresentable {
     public func updateNSView(_ scroll: NSScrollView, context: Context) {
         let coord = context.coordinator
         coord.parent = self
+        coord.promises.onProgress = onTransferProgress
         guard let table = coord.table else { return }
         table.onToggle = { [weak coord] in coord?.parent.onToggle() }
         table.scrubber.onScrub = { [weak coord] delta in coord?.parent.onScrub(.move(delta)) }
@@ -177,29 +200,34 @@ public struct SongTable: NSViewRepresentable {
             }
         }
         table.onGetInfo = { [weak coord] in
-            guard let coord, coord.selectedIDs().count == 1,
+            guard let coord, coord.enabled, !coord.parent.isLocalSource,
+                  coord.selectedIDs().count == 1,
                   let track = coord.tracks.first(where: { $0.id == coord.selectedIDs().first }) else { return }
             coord.parent.onGetInfo(track)
         }
         table.onDelete = { [weak coord] in
-            guard let coord else { return }
+            guard let coord, coord.enabled, !coord.parent.isLocalSource else { return }
             let ids = coord.selectedIDs()
             if !ids.isEmpty { coord.parent.onRemove(ids) }
         }
         table.onDeleteFromDevice = { [weak coord] in
-            guard let coord else { return }
+            guard let coord, coord.enabled, !coord.parent.isLocalSource else { return }
             let ids = coord.selectedIDs()
             if !ids.isEmpty { coord.parent.onDeleteFromDevice(ids) }
         }
 
         let uncheckedNow = unchecked.wrappedValue
-        let changed = coord.tracks != tracks || coord.nowPlaying != nowPlaying || coord.shownUnchecked != uncheckedNow
+        let changed = coord.tracks != tracks
+            || coord.nowPlaying != nowPlaying
+            || coord.shownUnchecked != uncheckedNow
+            || coord.isLocalSource != isLocalSource
         // reloadData clears the selection, so remember it by song (using the
         // rows as they were) and put it back afterwards.
         let kept = changed ? coord.selectionSnapshot() : nil
         coord.tracks = tracks
         coord.nowPlaying = nowPlaying
         coord.shownUnchecked = uncheckedNow
+        coord.isLocalSource = isLocalSource
         coord.enabled = enabled
         emptyMessageUpdate(coord)
         if changed {
@@ -208,7 +236,7 @@ public struct SongTable: NSViewRepresentable {
         }
         coord.applySelection(selection.wrappedValue)
         coord.applySort(key: sortKey, ascending: sortAscending, table: table)
-        coord.empty?.frame = scroll.bounds
+        coord.empty?.frame = scroll.contentView.frame
     }
 
     private func emptyMessageUpdate(_ coord: Coordinator) {
@@ -221,6 +249,7 @@ public struct SongTable: NSViewRepresentable {
         var tracks: [Track] = []
         var nowPlaying: UInt32?
         var shownUnchecked = Set<UInt32>()
+        var isLocalSource = false
         var enabled = true
         weak var table: SongTableView?
         weak var empty: EmptyMessageView?
@@ -278,6 +307,15 @@ public struct SongTable: NSViewRepresentable {
             return ids
         }
 
+        func selectedTracks() -> [Track] {
+            guard let table else { return [] }
+            return table.selectedRowIndexes.compactMap { tracks.indices.contains($0) ? tracks[$0] : nil }
+        }
+
+        func selectedFileURLs() -> [URL] {
+            selectedTracks().compactMap { parent.fileURL($0) }
+        }
+
         func applySelection(_ ids: Set<UInt32>) {
             guard let table, !applyingSelection else { return }
             let current = selectedIDs()
@@ -326,9 +364,7 @@ public struct SongTable: NSViewRepresentable {
 
         /// Clicking a checkbox toggles just that song and leaves the selection
         /// alone, as in iTunes.
-        func toggleCheck(row: Int) {
-            guard tracks.indices.contains(row) else { return }
-            let id = tracks[row].id
+        func toggleCheck(id: UInt32) {
             var set = parent.unchecked.wrappedValue
             if set.contains(id) { set.remove(id) } else { set.insert(id) }
             parent.unchecked.wrappedValue = set
@@ -361,14 +397,18 @@ public struct SongTable: NSViewRepresentable {
                 let cell = tableView.makeView(withIdentifier: id, owner: self) as? CheckCell ?? CheckCell()
                 cell.identifier = id
                 cell.checked = !dimmed
-                cell.onToggle = { [weak self] in self?.toggleCheck(row: row) }
+                let trackID = track.id
+                cell.onToggle = { [weak self] in self?.toggleCheck(id: trackID) }
                 return cell
             case "rating":
                 let cell = tableView.makeView(withIdentifier: id, owner: self) as? RatingCell ?? RatingCell()
                 cell.identifier = id
                 cell.stars.rating = track.rating
+                cell.stars.isInteractive = !isLocalSource && enabled
+                let trackID = track.id
                 cell.stars.onRate = { [weak self] value in
-                    self?.parent.onRate(track.id, value)
+                    guard let self, self.enabled, !self.isLocalSource else { return }
+                    self.parent.onRate(trackID, value)
                 }
                 return cell
             case "title":
@@ -419,32 +459,85 @@ public struct SongTable: NSViewRepresentable {
             guard tracks.indices.contains(row) else { return nil }
             let track = tracks[row]
             guard let url = parent.fileURL(track), FileManager.default.fileExists(atPath: url.path) else { return nil }
+            if isLocalSource {
+                return LocalFilePasteboardItem.make(url: url)
+            }
             return TrackPromise.make(track: track, sourceURL: url, delegate: promises)
         }
 
         public func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
             session.draggingFormation = .pile
-            (tableView as? SongTableView)?.draggedTrackIDs = rowIndexes.compactMap { tracks.indices.contains($0) ? tracks[$0].id : nil }
+            guard let songTable = tableView as? SongTableView else { return }
+            if isLocalSource {
+                songTable.draggedTrackIDs = []
+                songTable.draggedLocalURLs = rowIndexes.compactMap { idx -> URL? in
+                    guard tracks.indices.contains(idx) else { return nil }
+                    return parent.fileURL(tracks[idx])
+                }
+            } else {
+                songTable.draggedLocalURLs = []
+                songTable.draggedTrackIDs = rowIndexes.compactMap { tracks.indices.contains($0) ? tracks[$0].id : nil }
+                promises.beginBatch(count: songTable.draggedTrackIDs.count)
+            }
         }
 
         public func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
             (tableView as? SongTableView)?.draggedTrackIDs = []
+            (tableView as? SongTableView)?.draggedLocalURLs = []
         }
 
         public func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
             guard enabled else { return [] }
-            let fallback = (info.draggingSource as? SongTableView)?.draggedTrackIDs ?? []
-            guard case .files = DropIntent.resolve(pasteboard: info.draggingPasteboard, fallbackTrackIDs: fallback) else { return [] }
-            tableView.setDropRow(-1, dropOperation: .on)
-            return .copy
+            let dragSource = info.draggingSource as? SongTableView
+            let fallbackIDs = dragSource?.draggedTrackIDs ?? []
+            let fallbackLocal = dragSource?.draggedLocalURLs ?? []
+            guard let intent = DropIntent.resolve(
+                pasteboard: info.draggingPasteboard,
+                fallbackTrackIDs: fallbackIDs,
+                fallbackLocalURLs: fallbackLocal
+            ) else { return [] }
+
+            if isLocalSource {
+                // Only accept external Finder files onto the local Music table (never local songs onto themselves).
+                guard case .files = intent else { return [] }
+                tableView.setDropRow(-1, dropOperation: .on)
+                return .copy
+            } else {
+                // Accept Finder files or Mac Music files onto the iPod / playlist table.
+                switch intent {
+                case .files, .localFiles:
+                    tableView.setDropRow(-1, dropOperation: .on)
+                    return .copy
+                case .tracks:
+                    return []
+                }
+            }
         }
 
         public func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
             guard enabled else { return false }
-            let fallback = (info.draggingSource as? SongTableView)?.draggedTrackIDs ?? []
-            guard case .files(let urls) = DropIntent.resolve(pasteboard: info.draggingPasteboard, fallbackTrackIDs: fallback) else { return false }
-            parent.onImportFiles(urls)
-            return true
+            let dragSource = info.draggingSource as? SongTableView
+            let fallbackIDs = dragSource?.draggedTrackIDs ?? []
+            let fallbackLocal = dragSource?.draggedLocalURLs ?? []
+            guard let intent = DropIntent.resolve(
+                pasteboard: info.draggingPasteboard,
+                fallbackTrackIDs: fallbackIDs,
+                fallbackLocalURLs: fallbackLocal
+            ) else { return false }
+
+            if isLocalSource {
+                guard case .files(let urls) = intent else { return false }
+                parent.onImportFiles(urls)
+                return true
+            } else {
+                switch intent {
+                case .files(let urls), .localFiles(let urls):
+                    parent.onImportFiles(urls)
+                    return true
+                case .tracks:
+                    return false
+                }
+            }
         }
 
         private func alignment(for key: String) -> NSTextAlignment {
@@ -572,6 +665,7 @@ final class ArrowScrubber {
 
 final class SongTableView: NSTableView {
     var draggedTrackIDs: [UInt32] = []
+    var draggedLocalURLs: [URL] = []
     var onToggle: (() -> Void)?
     var onPlaySelection: (() -> Void)?
     var onGetInfo: (() -> Void)?
@@ -756,13 +850,51 @@ extension SongTable.Coordinator {
         check.target = self
         check.isEnabled = !ids.isEmpty
         menu.addItem(check)
+
+        if isLocalSource {
+            if ids.count == 1 {
+                let reveal = NSMenuItem(title: "Show in Finder", action: #selector(menuRevealInFinder), keyEquivalent: "")
+                reveal.target = self
+                menu.addItem(reveal)
+            }
+            if let devName = parent.deviceName {
+                menu.addItem(.separator())
+                let copyTitle = ids.count > 1 ? "Copy \(ids.count) Songs to \(devName)" : "Copy to \(devName)"
+                let copy = NSMenuItem(title: copyTitle, action: #selector(menuCopyToDevice), keyEquivalent: "")
+                copy.target = self
+                copy.isEnabled = enabled && !ids.isEmpty
+                menu.addItem(copy)
+
+                let add = NSMenuItem(title: "Add to \(devName) Playlist", action: nil, keyEquivalent: "")
+                let sub = NSMenu()
+                let make = NSMenuItem(title: "New Playlist…", action: #selector(menuNewPlaylistWithFiles), keyEquivalent: "")
+                make.target = self
+                make.isEnabled = enabled && !ids.isEmpty
+                sub.addItem(make)
+                if !parent.playlists.isEmpty { sub.addItem(.separator()) }
+                for pl in parent.playlists {
+                    let item = NSMenuItem(title: pl.name, action: #selector(menuCopyToDevicePlaylist(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = NSNumber(value: pl.id)
+                    item.isEnabled = enabled && !ids.isEmpty
+                    sub.addItem(item)
+                }
+                add.submenu = sub
+                add.isEnabled = enabled && !ids.isEmpty
+                menu.addItem(add)
+            }
+            return menu
+        }
+
+        // iPod track context menu
         let info = NSMenuItem(title: "Get Info", action: #selector(menuGetInfo), keyEquivalent: "")
         info.target = self
-        info.isEnabled = ids.count == 1
+        info.isEnabled = enabled && ids.count == 1
         menu.addItem(info)
         if ids.count == 1 {
             let art = NSMenuItem(title: "Set Artwork…", action: #selector(menuArtwork), keyEquivalent: "")
             art.target = self
+            art.isEnabled = enabled
             menu.addItem(art)
         }
         menu.addItem(.separator())
@@ -770,44 +902,51 @@ extension SongTable.Coordinator {
         let sub = NSMenu()
         let make = NSMenuItem(title: "New Playlist…", action: #selector(menuNewPlaylist), keyEquivalent: "")
         make.target = self
+        make.isEnabled = enabled
         sub.addItem(make)
         if !parent.playlists.isEmpty { sub.addItem(.separator()) }
         for pl in parent.playlists {
             let item = NSMenuItem(title: pl.name, action: #selector(menuAddToPlaylist(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = NSNumber(value: pl.id)
+            item.isEnabled = enabled
             sub.addItem(item)
         }
         add.submenu = sub
-        add.isEnabled = !ids.isEmpty
+        add.isEnabled = enabled && !ids.isEmpty
         menu.addItem(add)
+
+        let toMac = NSMenuItem(title: "Copy to Mac Music Folder", action: #selector(menuCopyToLocalMusic), keyEquivalent: "")
+        toMac.target = self
+        toMac.isEnabled = enabled && !ids.isEmpty
+        menu.addItem(toMac)
+
         let export = NSMenuItem(title: "Copy to Folder…", action: #selector(menuExport), keyEquivalent: "")
         export.target = self
-        export.isEnabled = !ids.isEmpty
+        export.isEnabled = enabled && !ids.isEmpty
         menu.addItem(export)
+
         let re = NSMenuItem(title: "Re-encode to 44.1 kHz", action: #selector(menuReencode), keyEquivalent: "")
         re.target = self
-        re.isEnabled = !ids.isEmpty
+        re.isEnabled = enabled && !ids.isEmpty
         menu.addItem(re)
         menu.addItem(.separator())
         if parent.inPlaylist {
             let fromList = NSMenuItem(title: "Remove from Playlist", action: #selector(menuDelete), keyEquivalent: "")
             fromList.target = self
-            fromList.isEnabled = !ids.isEmpty
+            fromList.isEnabled = enabled && !ids.isEmpty
             menu.addItem(fromList)
         }
         let deleteTitle = parent.inPlaylist ? "Delete from iPod" : (ids.count > 1 ? "Delete \(ids.count) Songs" : "Delete")
         let delete = NSMenuItem(title: deleteTitle, action: #selector(menuDeleteFromDevice), keyEquivalent: "")
         delete.target = self
-        delete.isEnabled = !ids.isEmpty
+        delete.isEnabled = enabled && !ids.isEmpty
         menu.addItem(delete)
         return menu
     }
 
     @objc func menuPlay() { table?.onPlaySelection?() }
-    @objc func menuToggleCheck() {
-        toggleCheckSelection()
-    }
+    @objc func menuToggleCheck() { toggleCheckSelection() }
     @objc func menuGetInfo() { table?.onGetInfo?() }
     @objc func menuArtwork() {
         guard let id = selectedIDs().first else { return }
@@ -818,6 +957,7 @@ extension SongTable.Coordinator {
         guard let n = sender.representedObject as? NSNumber else { return }
         parent.onAddToPlaylist(n.uint64Value, Array(selectedIDs()))
     }
+    @objc func menuCopyToLocalMusic() { parent.onCopyToLocalMusic(selectedIDs()) }
     @objc func menuExport() { parent.onExport(selectedIDs()) }
     @objc func menuReencode() { parent.onReencode(selectedIDs()) }
     @objc func menuDelete() {
@@ -827,6 +967,23 @@ extension SongTable.Coordinator {
     @objc func menuDeleteFromDevice() {
         let ids = selectedIDs()
         if !ids.isEmpty { parent.onDeleteFromDevice(ids) }
+    }
+    @objc func menuRevealInFinder() {
+        guard let track = selectedTracks().first else { return }
+        parent.onRevealInFinder(track)
+    }
+    @objc func menuCopyToDevice() {
+        let urls = selectedFileURLs()
+        if !urls.isEmpty { parent.onCopyToDevice(urls, nil) }
+    }
+    @objc func menuCopyToDevicePlaylist(_ sender: NSMenuItem) {
+        guard let n = sender.representedObject as? NSNumber else { return }
+        let urls = selectedFileURLs()
+        if !urls.isEmpty { parent.onCopyToDevice(urls, n.uint64Value) }
+    }
+    @objc func menuNewPlaylistWithFiles() {
+        let urls = selectedFileURLs()
+        if !urls.isEmpty { parent.onNewPlaylistWithFiles(urls) }
     }
 }
 
@@ -1182,8 +1339,9 @@ final class RatingCell: NSTableCellView {
 }
 
 final class StarRatingView: NSView {
-    var rating = 0 { didSet { needsDisplay = true } }
-    var emphasized = false { didSet { needsDisplay = true } }
+    var rating = 0 { didSet { if rating != oldValue { needsDisplay = true } } }
+    var emphasized = false { didSet { if emphasized != oldValue { needsDisplay = true } } }
+    var isInteractive = true
     var onRate: ((Int) -> Void)?
 
     override var isFlipped: Bool { true }
@@ -1203,12 +1361,6 @@ final class StarRatingView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        let x = convert(event.locationInWindow, from: nil).x
-        let slot = bounds.width / 5
-        var n = Int(x / slot) + 1
-        n = min(5, max(1, n))
-        if n == rating { n = 0 }
-        onRate?(n)
         if let table = enclosingScrollView?.documentView as? NSTableView {
             let row = table.row(for: self)
             if row >= 0 {
@@ -1216,6 +1368,13 @@ final class StarRatingView: NSView {
                 table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: extend)
             }
         }
+        guard isInteractive, bounds.width > 0 else { return }
+        let x = convert(event.locationInWindow, from: nil).x
+        let slot = bounds.width / 5
+        var n = Int(x / slot) + 1
+        n = min(5, max(1, n))
+        if n == rating { n = 0 }
+        onRate?(n)
     }
 
     private func drawStar(in rect: NSRect, filled: Bool, color: NSColor) {

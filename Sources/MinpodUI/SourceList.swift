@@ -2,41 +2,71 @@ import AppKit
 import SwiftUI
 import MinpodKit
 
-/// iTunes 6 source list: the iPod with its playlists tucked underneath.
-/// Accepts files and songs dropped onto a row.
+/// iTunes 11 source list: LIBRARY (Mac's Music folder) and DEVICES (the iPod
+/// with its playlists tucked underneath). Accepts files and songs dropped
+/// bi-directionally between Mac, iPod, playlists, and Finder.
 public struct SourceList: NSViewRepresentable {
+    public var localFolderName: String = "Music"
     public var deviceName: String?
+    /// Non-nil when a click-wheel iPod is detected on USB without Disk Mode enabled.
+    public var unmountedIPodName: String? = nil
     public var playlists: [ITunesDB.PlaylistInfo]
     public var selection: Binding<SourceItem>
+    /// True when the sidebar can accept interaction / drops (i.e. not busy).
     public var enabled: Bool
-    public var onImportFiles: ( _ urls: [URL], _ playlistID: UInt64?) -> Void
+    public var onImportFiles: (_ urls: [URL], _ playlistID: UInt64?) -> Void
     public var onAddTracks: (_ playlistID: UInt64, _ trackIDs: [UInt32]) -> Void
+    public var onImportToLocal: (_ urls: [URL]) -> Void = { _ in }
+    public var onExportTracksToLocal: (_ trackIDs: [UInt32]) -> Void = { _ in }
     public var onRename: (UInt64) -> Void
     public var onDeletePlaylist: (UInt64) -> Void
     public var onEject: () -> Void
+    public var onShowDiskModeHelp: () -> Void = {}
+    public var onNewPlaylist: () -> Void = {}
+    public var onChooseMusicFolder: () -> Void = {}
+    public var onRevealMusicFolder: () -> Void = {}
+    public var onRefreshLocal: () -> Void = {}
     /// Space in the sidebar plays/pauses, as it does anywhere in iTunes.
     public var onPlayPause: () -> Void = {}
 
     public init(
+        localFolderName: String = "Music",
         deviceName: String?,
+        unmountedIPodName: String? = nil,
         playlists: [ITunesDB.PlaylistInfo],
         selection: Binding<SourceItem>,
         enabled: Bool,
         onImportFiles: @escaping ([URL], UInt64?) -> Void,
         onAddTracks: @escaping (UInt64, [UInt32]) -> Void,
+        onImportToLocal: @escaping ([URL]) -> Void = { _ in },
+        onExportTracksToLocal: @escaping ([UInt32]) -> Void = { _ in },
         onRename: @escaping (UInt64) -> Void,
         onDeletePlaylist: @escaping (UInt64) -> Void,
-        onEject: @escaping () -> Void = {}
+        onEject: @escaping () -> Void = {},
+        onShowDiskModeHelp: @escaping () -> Void = {},
+        onNewPlaylist: @escaping () -> Void = {},
+        onChooseMusicFolder: @escaping () -> Void = {},
+        onRevealMusicFolder: @escaping () -> Void = {},
+        onRefreshLocal: @escaping () -> Void = {}
     ) {
+        self.localFolderName = localFolderName
         self.deviceName = deviceName
+        self.unmountedIPodName = unmountedIPodName
         self.playlists = playlists
         self.selection = selection
         self.enabled = enabled
         self.onImportFiles = onImportFiles
         self.onAddTracks = onAddTracks
+        self.onImportToLocal = onImportToLocal
+        self.onExportTracksToLocal = onExportTracksToLocal
         self.onRename = onRename
         self.onDeletePlaylist = onDeletePlaylist
         self.onEject = onEject
+        self.onShowDiskModeHelp = onShowDiskModeHelp
+        self.onNewPlaylist = onNewPlaylist
+        self.onChooseMusicFolder = onChooseMusicFolder
+        self.onRevealMusicFolder = onRevealMusicFolder
+        self.onRefreshLocal = onRefreshLocal
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -53,7 +83,7 @@ public struct SourceList: NSViewRepresentable {
         table.rowHeight = 20
         table.focusRingType = .none
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        table.registerForDraggedTypes([.fileURL, DragPasteboard.filenames, DragPasteboard.trackID])
+        table.registerForDraggedTypes([.fileURL, DragPasteboard.filenames, DragPasteboard.trackID, DragPasteboard.localFile])
         table.draggingDestinationFeedbackStyle = .regular
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
@@ -78,7 +108,12 @@ public struct SourceList: NSViewRepresentable {
     public func updateNSView(_ scroll: NSScrollView, context: Context) {
         let coord = context.coordinator
         coord.parent = self
-        let rows = Self.rows(deviceName: deviceName, playlists: playlists)
+        let rows = Self.rows(
+            localFolderName: localFolderName,
+            deviceName: deviceName,
+            unmountedIPodName: unmountedIPodName,
+            playlists: playlists
+        )
         let name = deviceName ?? "iPod"
         if coord.rows != rows || coord.deviceName != name || coord.connected != (deviceName != nil) {
             coord.rows = rows
@@ -93,11 +128,26 @@ public struct SourceList: NSViewRepresentable {
         coord.applySelection(selection.wrappedValue)
     }
 
-    static func rows(deviceName: String?, playlists: [ITunesDB.PlaylistInfo]) -> [SourceRow] {
-        _ = deviceName
-        var rows: [SourceRow] = [.header("DEVICES"), .music]
-        for pl in playlists {
-            rows.append(.playlist(id: pl.id, name: pl.name))
+    static func rows(
+        localFolderName: String = "Music",
+        deviceName: String?,
+        unmountedIPodName: String? = nil,
+        playlists: [ITunesDB.PlaylistInfo]
+    ) -> [SourceRow] {
+        var rows: [SourceRow] = [
+            .header("LIBRARY"),
+            .localMusic(name: localFolderName),
+            .header("DEVICES")
+        ]
+        if deviceName != nil {
+            rows.append(.music)
+            for pl in playlists {
+                rows.append(.playlist(id: pl.id, name: pl.name))
+            }
+        } else if let unmounted = unmountedIPodName {
+            rows.append(.diskModeWarning(name: unmounted))
+        } else {
+            rows.append(.noDevice)
         }
         return rows
     }
@@ -127,7 +177,10 @@ public struct SourceList: NSViewRepresentable {
             guard let table, !applyingSelection else { return }
             let index: Int? = {
                 switch item {
-                case .library: return rows.firstIndex { if case .music = $0 { return true }; return false }
+                case .localMusic:
+                    return rows.firstIndex { if case .localMusic = $0 { return true }; return false }
+                case .library:
+                    return rows.firstIndex { if case .music = $0 { return true }; return false }
                 case .playlist(let id):
                     return rows.firstIndex {
                         if case .playlist(let pid, _) = $0 { return pid == id }
@@ -135,8 +188,10 @@ public struct SourceList: NSViewRepresentable {
                     }
                 }
             }()
-            // An item that's gone (a deleted playlist) falls back to the library row.
-            let target = index ?? rows.firstIndex(of: .music)
+            // Fall back to the iPod library if connected, otherwise local Music.
+            let target = index
+                ?? rows.firstIndex { if case .music = $0 { return true }; return false }
+                ?? rows.firstIndex { if case .localMusic = $0 { return true }; return false }
             guard let target, table.selectedRowIndexes != IndexSet(integer: target) else { return }
             applyingSelection = true
             table.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false)
@@ -146,8 +201,13 @@ public struct SourceList: NSViewRepresentable {
 
         @objc func doubleClicked(_ sender: Any?) {
             guard let table, table.clickedRow >= 0, rows.indices.contains(table.clickedRow) else { return }
-            if case .playlist(let id, _) = rows[table.clickedRow] {
-                parent.onRename(id)
+            switch rows[table.clickedRow] {
+            case .playlist(let id, _):
+                if enabled && connected { parent.onRename(id) }
+            case .diskModeWarning, .noDevice:
+                parent.onShowDiskModeHelp()
+            default:
+                break
             }
         }
 
@@ -166,35 +226,41 @@ public struct SourceList: NSViewRepresentable {
             switch rows[row] {
             case .header(let title):
                 cell.showHeader(title)
+            case .localMusic(let name):
+                cell.showLocalMusic(title: name)
             case .music:
                 cell.showDevice(title: deviceName, ejectable: connected) { [weak self] in
                     self?.parent.onEject()
                 }
             case .playlist(_, let name):
                 cell.showPlaylist(title: name)
+            case .diskModeWarning(let name):
+                cell.showStatus(title: "\(name) (Disk Mode Off)", warning: true)
+            case .noDevice:
+                cell.showStatus(title: "No iPod Connected", warning: false)
             }
             return cell
         }
 
         public func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-            let header = rows.indices.contains(row) && rows[row].isHeader
-            let ident = NSUserInterfaceItemIdentifier(header ? "sourceHeader" : "sourceItem")
+            let nonSelectable = rows.indices.contains(row) && !rows[row].isSelectable
+            let ident = NSUserInterfaceItemIdentifier(nonSelectable ? "sourceHeader" : "sourceItem")
             let view = tableView.makeView(withIdentifier: ident, owner: self) as? SourceRowView ?? SourceRowView()
             view.identifier = ident
-            view.drawsAsHeader = header
+            view.drawsAsHeader = nonSelectable
             view.needsDisplay = true
             return view
         }
 
         public func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
             guard enabled else { return tableView.selectedRowIndexes }
-            let allowed = proposed.filteredIndexSet { rows.indices.contains($0) && !rows[$0].isHeader }
+            let allowed = proposed.filteredIndexSet { rows.indices.contains($0) && rows[$0].isSelectable }
             return allowed.isEmpty ? tableView.selectedRowIndexes : allowed
         }
 
         public func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-            guard enabled, rows.indices.contains(row) else { return false }
-            return !rows[row].isHeader
+            guard rows.indices.contains(row) else { return false }
+            return enabled && rows[row].isSelectable
         }
 
         public func tableViewSelectionDidChange(_ notification: Notification) {
@@ -204,9 +270,10 @@ public struct SourceList: NSViewRepresentable {
             guard !applyingSelection, let table, rows.indices.contains(table.selectedRow) else { return }
             let item: SourceItem?
             switch rows[table.selectedRow] {
+            case .localMusic: item = .localMusic
             case .music: item = .library
             case .playlist(let id, _): item = .playlist(id)
-            case .header: item = nil
+            case .header, .diskModeWarning, .noDevice: item = nil
             }
             if let item, item != parent.selection.wrappedValue {
                 parent.selection.wrappedValue = item
@@ -215,10 +282,28 @@ public struct SourceList: NSViewRepresentable {
 
         public func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
             guard enabled, rows.indices.contains(row) else { return [] }
-            let fallback = (info.draggingSource as? SongTableView)?.draggedTrackIDs ?? []
-            guard let intent = DropIntent.resolve(pasteboard: info.draggingPasteboard, fallbackTrackIDs: fallback) else { return [] }
+            let dragSource = info.draggingSource as? SongTableView
+            let fallbackIDs = dragSource?.draggedTrackIDs ?? []
+            let fallbackLocal = dragSource?.draggedLocalURLs ?? []
+            guard let intent = DropIntent.resolve(
+                pasteboard: info.draggingPasteboard,
+                fallbackTrackIDs: fallbackIDs,
+                fallbackLocalURLs: fallbackLocal
+            ) else { return [] }
+
             switch (rows[row], intent) {
-            case (.music, .files), (.playlist, .files), (.playlist, .tracks):
+            // Drop Finder files or iPod tracks onto Mac's Music folder (bi-directional!)
+            case (.localMusic, .files), (.localMusic, .tracks):
+                tableView.setDropRow(row, dropOperation: .on)
+                return .copy
+            // Drop Finder files or Mac Music tracks onto connected iPod
+            case (.music, .files) where connected, (.music, .localFiles) where connected:
+                tableView.setDropRow(row, dropOperation: .on)
+                return .copy
+            // Drop Finder files, Mac Music tracks, or iPod tracks onto an iPod playlist
+            case (.playlist, .files) where connected,
+                 (.playlist, .localFiles) where connected,
+                 (.playlist, .tracks) where connected:
                 tableView.setDropRow(row, dropOperation: .on)
                 return .copy
             default:
@@ -228,39 +313,69 @@ public struct SourceList: NSViewRepresentable {
 
         public func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
             guard enabled, rows.indices.contains(row) else { return false }
-            let fallback = (info.draggingSource as? SongTableView)?.draggedTrackIDs ?? []
-            guard let intent = DropIntent.resolve(pasteboard: info.draggingPasteboard, fallbackTrackIDs: fallback) else { return false }
+            let dragSource = info.draggingSource as? SongTableView
+            let fallbackIDs = dragSource?.draggedTrackIDs ?? []
+            let fallbackLocal = dragSource?.draggedLocalURLs ?? []
+            guard let intent = DropIntent.resolve(
+                pasteboard: info.draggingPasteboard,
+                fallbackTrackIDs: fallbackIDs,
+                fallbackLocalURLs: fallbackLocal
+            ) else { return false }
+
             switch rows[row] {
-            case .music:
-                if case .files(let urls) = intent {
-                    parent.onImportFiles(urls, nil)
-                    return true
-                }
-            case .playlist(let id, _):
+            case .localMusic:
                 switch intent {
                 case .files(let urls):
+                    parent.onImportToLocal(urls)
+                    return true
+                case .tracks(let ids):
+                    parent.onExportTracksToLocal(ids)
+                    return true
+                case .localFiles:
+                    return false
+                }
+            case .music where connected:
+                switch intent {
+                case .files(let urls), .localFiles(let urls):
+                    parent.onImportFiles(urls, nil)
+                    return true
+                case .tracks:
+                    return false
+                }
+            case .playlist(let id, _) where connected:
+                switch intent {
+                case .files(let urls), .localFiles(let urls):
                     parent.onImportFiles(urls, id)
                     return true
                 case .tracks(let ids):
                     parent.onAddTracks(id, ids)
                     return true
                 }
-            case .header:
-                break
+            default:
+                return false
             }
-            return false
         }
     }
 }
 
 enum SourceRow: Equatable {
     case header(String)
+    case localMusic(name: String)
     case music
     case playlist(id: UInt64, name: String)
+    case diskModeWarning(name: String)
+    case noDevice
 
     var isHeader: Bool {
         if case .header = self { return true }
         return false
+    }
+
+    var isSelectable: Bool {
+        switch self {
+        case .localMusic, .music, .playlist: return true
+        case .header, .diskModeWarning, .noDevice: return false
+        }
     }
 }
 
@@ -290,21 +405,76 @@ final class SourceTableView: NSTableView {
         return super.validateProposedFirstResponder(responder, for: event)
     }
 
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+        if row >= 0, let coord = dataSource as? SourceList.Coordinator, coord.rows.indices.contains(row) {
+            switch coord.rows[row] {
+            case .diskModeWarning, .noDevice:
+                coord.parent.onShowDiskModeHelp()
+                return
+            default:
+                break
+            }
+        }
+        super.mouseDown(with: event)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let row = self.row(at: convert(event.locationInWindow, from: nil))
         guard row >= 0, let coord = dataSource as? SourceList.Coordinator, coord.rows.indices.contains(row) else { return nil }
-        guard case .playlist(let id, _) = coord.rows[row] else { return nil }
-        selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        let menu = NSMenu()
-        let rename = NSMenuItem(title: "Rename…", action: #selector(SourceList.Coordinator.renameFromMenu(_:)), keyEquivalent: "")
-        rename.target = coord
-        rename.representedObject = NSNumber(value: id)
-        menu.addItem(rename)
-        let delete = NSMenuItem(title: "Delete Playlist", action: #selector(SourceList.Coordinator.deleteFromMenu(_:)), keyEquivalent: "")
-        delete.target = coord
-        delete.representedObject = NSNumber(value: id)
-        menu.addItem(delete)
-        return menu
+        switch coord.rows[row] {
+        case .localMusic:
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            let menu = NSMenu()
+            let show = NSMenuItem(title: "Show Music Folder in Finder", action: #selector(SourceList.Coordinator.revealLocalFromMenu), keyEquivalent: "")
+            show.target = coord
+            menu.addItem(show)
+            let choose = NSMenuItem(title: "Choose Music Folder…", action: #selector(SourceList.Coordinator.chooseLocalFromMenu), keyEquivalent: "")
+            choose.target = coord
+            choose.isEnabled = coord.enabled
+            menu.addItem(choose)
+            let refresh = NSMenuItem(title: "Refresh", action: #selector(SourceList.Coordinator.refreshLocalFromMenu), keyEquivalent: "")
+            refresh.target = coord
+            refresh.isEnabled = coord.enabled
+            menu.addItem(refresh)
+            return menu
+        case .music:
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            let menu = NSMenu()
+            let newPL = NSMenuItem(title: "New Playlist…", action: #selector(SourceList.Coordinator.newPlaylistFromMenu), keyEquivalent: "")
+            newPL.target = coord
+            newPL.isEnabled = coord.enabled && coord.connected
+            menu.addItem(newPL)
+            menu.addItem(.separator())
+            let eject = NSMenuItem(title: "Eject \(coord.deviceName)", action: #selector(SourceList.Coordinator.ejectFromMenu), keyEquivalent: "")
+            eject.target = coord
+            eject.isEnabled = coord.enabled && coord.connected
+            menu.addItem(eject)
+            return menu
+        case .playlist(let id, _):
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            let menu = NSMenu()
+            let rename = NSMenuItem(title: "Rename…", action: #selector(SourceList.Coordinator.renameFromMenu(_:)), keyEquivalent: "")
+            rename.target = coord
+            rename.representedObject = NSNumber(value: id)
+            rename.isEnabled = coord.enabled && coord.connected
+            menu.addItem(rename)
+            let delete = NSMenuItem(title: "Delete Playlist", action: #selector(SourceList.Coordinator.deleteFromMenu(_:)), keyEquivalent: "")
+            delete.target = coord
+            delete.representedObject = NSNumber(value: id)
+            delete.isEnabled = coord.enabled && coord.connected
+            menu.addItem(delete)
+            return menu
+        case .diskModeWarning, .noDevice:
+            let menu = NSMenu()
+            let help = NSMenuItem(title: "How to Turn On Disk Mode…", action: #selector(SourceList.Coordinator.diskModeHelpFromMenu), keyEquivalent: "")
+            help.target = coord
+            menu.addItem(help)
+            return menu
+        case .header:
+            return nil
+        }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -314,8 +484,23 @@ final class SourceTableView: NSTableView {
             if !event.isARepeat { (dataSource as? SourceList.Coordinator)?.parent.onPlayPause() }
             return
         }
+        // Up / Down arrows jump over non-selectable headers and status rows.
+        if (event.keyCode == 125 || event.keyCode == 126),
+           let coord = dataSource as? SourceList.Coordinator, coord.enabled {
+            let step = event.keyCode == 125 ? 1 : -1
+            var next = selectedRow + step
+            while coord.rows.indices.contains(next) && !coord.rows[next].isSelectable {
+                next += step
+            }
+            if coord.rows.indices.contains(next) {
+                selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+                scrollRowToVisible(next)
+            }
+            return
+        }
         if event.keyCode == 51 || event.keyCode == 117 {
             guard let coord = dataSource as? SourceList.Coordinator,
+                  coord.enabled, coord.connected,
                   selectedRow >= 0, coord.rows.indices.contains(selectedRow),
                   case .playlist(let id, _) = coord.rows[selectedRow] else { return }
             coord.parent.onDeletePlaylist(id)
@@ -334,6 +519,12 @@ extension SourceList.Coordinator {
         guard let n = sender.representedObject as? NSNumber else { return }
         parent.onDeletePlaylist(n.uint64Value)
     }
+    @objc func newPlaylistFromMenu() { parent.onNewPlaylist() }
+    @objc func ejectFromMenu() { parent.onEject() }
+    @objc func revealLocalFromMenu() { parent.onRevealMusicFolder() }
+    @objc func chooseLocalFromMenu() { parent.onChooseMusicFolder() }
+    @objc func refreshLocalFromMenu() { parent.onRefreshLocal() }
+    @objc func diskModeHelpFromMenu() { parent.onShowDiskModeHelp() }
 }
 
 final class SourceScrollView: NSScrollView {
@@ -401,6 +592,36 @@ final class SourceRowView: NSTableRowView {
 
 /// 16-point sidebar icons.
 enum SourceIcons {
+    /// Classic iTunes blue beamed-eighth-notes icon for the Mac Music library.
+    static let musicLibrary: NSImage = {
+        let image = NSImage(size: NSSize(width: 16, height: 16))
+        image.lockFocus()
+        let note = "\u{266B}" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.boldSystemFont(ofSize: 13),
+            .foregroundColor: NSColor(calibratedRed: 0.22, green: 0.48, blue: 0.86, alpha: 1)
+        ]
+        let size = note.size(withAttributes: attrs)
+        note.draw(at: NSPoint(x: 8 - size.width / 2, y: 8 - size.height / 2), withAttributes: attrs)
+        image.unlockFocus()
+        return image
+    }()
+
+    /// White beamed-eighth-notes for when the Music row is selected.
+    static let musicLibrarySelected: NSImage = {
+        let image = NSImage(size: NSSize(width: 16, height: 16))
+        image.lockFocus()
+        let note = "\u{266B}" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.boldSystemFont(ofSize: 13),
+            .foregroundColor: NSColor.white
+        ]
+        let size = note.size(withAttributes: attrs)
+        note.draw(at: NSPoint(x: 8 - size.width / 2, y: 8 - size.height / 2), withAttributes: attrs)
+        image.unlockFocus()
+        return image
+    }()
+
     /// A white click-wheel iPod.
     static let iPod: NSImage = {
         let image = NSImage(size: NSSize(width: 16, height: 16))
@@ -429,6 +650,14 @@ enum SourceIcons {
         button.stroke()
         image.unlockFocus()
         return image
+    }()
+
+    /// Amber warning triangle for an iPod connected without Disk Mode.
+    static let warning: NSImage = {
+        let img = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Disk Mode Off")
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            .applying(.init(paletteColors: [NSColor(calibratedRed: 0.78, green: 0.48, blue: 0.04, alpha: 1)]))
+        return img?.withSymbolConfiguration(cfg) ?? iPod
     }()
 
     /// Blue square with a white note: a regular playlist.
@@ -492,6 +721,8 @@ final class EjectMark: NSView {
 }
 
 final class SourceCell: NSTableCellView {
+    private enum Kind { case header, localMusic, device, playlist, status(warning: Bool) }
+    private var kind: Kind = .device
     private let iconView = NSImageView()
     private let disclosure = DisclosureMark()
     private let eject = EjectMark()
@@ -546,6 +777,20 @@ final class SourceCell: NSTableCellView {
 
     private func applyColors() {
         let selected = backgroundStyle == .emphasized
+        switch kind {
+        case .header:
+            return
+        case .status(let warning):
+            textField?.textColor = warning
+                ? NSColor(calibratedRed: 0.56, green: 0.34, blue: 0.02, alpha: 1)
+                : iTunesTheme.sourceHeader
+            textField?.font = warning ? iTunesTheme.bold(11) : iTunesTheme.text(11)
+            return
+        case .localMusic:
+            iconView.image = selected ? SourceIcons.musicLibrarySelected : SourceIcons.musicLibrary
+        case .device, .playlist:
+            break
+        }
         textField?.textColor = selected ? .white : iTunesTheme.sourceText
         textField?.font = selected ? iTunesTheme.bold(11) : iTunesTheme.text(11)
         disclosure.tint = selected ? .white : NSColor(calibratedWhite: 0.40, alpha: 1)
@@ -553,9 +798,11 @@ final class SourceCell: NSTableCellView {
     }
 
     func showHeader(_ title: String) {
+        kind = .header
         iconView.isHidden = true
         disclosure.isHidden = true
         eject.isHidden = true
+        eject.onClick = nil
         textLeading.constant = 10
         textTrailing.constant = -6
         let shadow = NSShadow()
@@ -569,9 +816,26 @@ final class SourceCell: NSTableCellView {
         ])
     }
 
-    func showDevice(title: String, ejectable: Bool, onEject: @escaping () -> Void) {
+    func showLocalMusic(title: String) {
+        kind = .localMusic
         textField?.attributedStringValue = NSAttributedString(string: "")
         iconView.isHidden = false
+        iconView.alphaValue = 1
+        disclosure.isHidden = true
+        eject.isHidden = true
+        eject.onClick = nil
+        iconLeading.constant = 16
+        textLeading.constant = 36
+        textTrailing.constant = -6
+        textField?.stringValue = title
+        applyColors()
+    }
+
+    func showDevice(title: String, ejectable: Bool, onEject: @escaping () -> Void) {
+        kind = .device
+        textField?.attributedStringValue = NSAttributedString(string: "")
+        iconView.isHidden = false
+        iconView.alphaValue = 1
         iconView.image = SourceIcons.iPod
         disclosure.isHidden = false
         eject.isHidden = !ejectable
@@ -584,14 +848,32 @@ final class SourceCell: NSTableCellView {
     }
 
     func showPlaylist(title: String) {
+        kind = .playlist
         textField?.attributedStringValue = NSAttributedString(string: "")
         iconView.isHidden = false
+        iconView.alphaValue = 1
         iconView.image = SourceIcons.playlist
         disclosure.isHidden = true
         eject.isHidden = true
         eject.onClick = nil
         iconLeading.constant = 30
         textLeading.constant = 50
+        textTrailing.constant = -6
+        textField?.stringValue = title
+        applyColors()
+    }
+
+    func showStatus(title: String, warning: Bool) {
+        kind = .status(warning: warning)
+        textField?.attributedStringValue = NSAttributedString(string: "")
+        iconView.isHidden = false
+        iconView.image = warning ? SourceIcons.warning : SourceIcons.iPod
+        iconView.alphaValue = warning ? 1 : 0.45
+        disclosure.isHidden = true
+        eject.isHidden = true
+        eject.onClick = nil
+        iconLeading.constant = 16
+        textLeading.constant = 36
         textTrailing.constant = -6
         textField?.stringValue = title
         applyColors()

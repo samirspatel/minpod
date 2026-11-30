@@ -5,14 +5,27 @@ import MinpodKit
 public struct WindowChrome: NSViewRepresentable {
     public init() {}
 
+    public func makeCoordinator() -> Coordinator { Coordinator() }
+
     public func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
-        DispatchQueue.main.async { Self.apply(view.window) }
+        DispatchQueue.main.async {
+            if let w = view.window, context.coordinator.appliedWindow !== w {
+                context.coordinator.appliedWindow = w
+                Self.apply(w)
+            }
+        }
         return view
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { Self.apply(nsView.window) }
+        guard let w = nsView.window, context.coordinator.appliedWindow !== w else { return }
+        context.coordinator.appliedWindow = w
+        DispatchQueue.main.async { Self.apply(w) }
+    }
+
+    public final class Coordinator {
+        weak var appliedWindow: NSWindow?
     }
 
     static func apply(_ window: NSWindow?) {
@@ -31,7 +44,9 @@ public struct WindowChrome: NSViewRepresentable {
 /// The iTunes 11 window: transport, LCD and search on top, sidebar on the left,
 /// view switcher over the song list, status bar along the bottom.
 public struct LibraryScreen: View {
+    public var localFolderName: String
     public var deviceName: String?
+    public var unmountedIPodName: String?
     @Binding public var source: SourceItem
     @Binding public var selection: Set<UInt32>
     @Binding public var search: String
@@ -49,6 +64,7 @@ public struct LibraryScreen: View {
     public var summary: String
     public var notice: String
     public var isBusy: Bool
+    public var transferProgress: TransferProgress?
     public var interactionsEnabled: Bool
     public var audioBytes: Int64
     public var otherBytes: Int64
@@ -58,6 +74,8 @@ public struct LibraryScreen: View {
     public var fileURL: (Track) -> URL?
     public var onSort: (String, Bool) -> Void
     public var onImportFiles: ([URL], UInt64?) -> Void
+    public var onImportToLocal: ([URL]) -> Void
+    public var onExportTracksToLocal: ([UInt32]) -> Void
     public var onAddTracks: (UInt64, [UInt32]) -> Void
     public var onRate: (UInt32, Int) -> Void
     public var onGetInfo: (Track) -> Void
@@ -67,8 +85,15 @@ public struct LibraryScreen: View {
     public var onReencode: (Set<UInt32>) -> Void
     public var onArtwork: (UInt32) -> Void
     public var onNewPlaylistWith: ([UInt32]) -> Void
+    public var onNewPlaylistWithFiles: ([URL]) -> Void
     public var onRenamePlaylist: (UInt64) -> Void
     public var onDeletePlaylist: (UInt64) -> Void
+    public var onRevealInFinder: (Track) -> Void
+    public var onShowDiskModeHelp: () -> Void
+    public var onCheckDevices: () -> Void
+    public var onChooseMusicFolder: () -> Void
+    public var onRevealMusicFolder: () -> Void
+    public var onRefreshLocal: () -> Void
     public var onPlay: (Track) -> Void
     public var onToggle: () -> Void
     public var onPrevious: () -> Void
@@ -88,6 +113,8 @@ public struct LibraryScreen: View {
     public var nowArtwork: NSImage?
     /// ← / → in the song list scrub the playing song.
     public var onScrub: (ScrubEvent) -> Void
+    /// Reports live progress when Finder resolves dragged file promises.
+    public var onTransferProgress: (@Sendable (TransferProgress?) -> Void)?
     /// The song's full length, shown when the remaining time is clicked.
     public var total: String
     /// Songs queued after the current one (the Up Next popover).
@@ -111,7 +138,9 @@ public struct LibraryScreen: View {
     }
 
     public init(
+        localFolderName: String = "Music",
         deviceName: String?,
+        unmountedIPodName: String? = nil,
         source: Binding<SourceItem>,
         selection: Binding<Set<UInt32>>,
         search: Binding<String>,
@@ -129,6 +158,7 @@ public struct LibraryScreen: View {
         summary: String,
         notice: String,
         isBusy: Bool,
+        transferProgress: TransferProgress? = nil,
         interactionsEnabled: Bool,
         audioBytes: Int64,
         otherBytes: Int64,
@@ -138,6 +168,8 @@ public struct LibraryScreen: View {
         fileURL: @escaping (Track) -> URL?,
         onSort: @escaping (String, Bool) -> Void,
         onImportFiles: @escaping ([URL], UInt64?) -> Void,
+        onImportToLocal: @escaping ([URL]) -> Void = { _ in },
+        onExportTracksToLocal: @escaping ([UInt32]) -> Void = { _ in },
         onAddTracks: @escaping (UInt64, [UInt32]) -> Void,
         onRate: @escaping (UInt32, Int) -> Void,
         onGetInfo: @escaping (Track) -> Void,
@@ -147,8 +179,15 @@ public struct LibraryScreen: View {
         onReencode: @escaping (Set<UInt32>) -> Void,
         onArtwork: @escaping (UInt32) -> Void,
         onNewPlaylistWith: @escaping ([UInt32]) -> Void,
+        onNewPlaylistWithFiles: @escaping ([URL]) -> Void = { _ in },
         onRenamePlaylist: @escaping (UInt64) -> Void,
         onDeletePlaylist: @escaping (UInt64) -> Void,
+        onRevealInFinder: @escaping (Track) -> Void = { _ in },
+        onShowDiskModeHelp: @escaping () -> Void = {},
+        onCheckDevices: @escaping () -> Void = {},
+        onChooseMusicFolder: @escaping () -> Void = {},
+        onRevealMusicFolder: @escaping () -> Void = {},
+        onRefreshLocal: @escaping () -> Void = {},
         onPlay: @escaping (Track) -> Void,
         onToggle: @escaping () -> Void,
         onPrevious: @escaping () -> Void,
@@ -165,13 +204,16 @@ public struct LibraryScreen: View {
         onRepeat: @escaping () -> Void = {},
         nowArtwork: NSImage? = nil,
         onScrub: @escaping (ScrubEvent) -> Void = { _ in },
+        onTransferProgress: (@Sendable (TransferProgress?) -> Void)? = nil,
         total: String = "",
         upNext: [Track] = [],
         onPlayUpNext: @escaping (Track) -> Void = { _ in },
         browseMode: Binding<BrowseMode>? = nil,
         browseValue: Binding<String?>? = nil
     ) {
+        self.localFolderName = localFolderName
         self.deviceName = deviceName
+        self.unmountedIPodName = unmountedIPodName
         _source = source
         _selection = selection
         _search = search
@@ -189,6 +231,7 @@ public struct LibraryScreen: View {
         self.summary = summary
         self.notice = notice
         self.isBusy = isBusy
+        self.transferProgress = transferProgress
         self.interactionsEnabled = interactionsEnabled
         self.audioBytes = audioBytes
         self.otherBytes = otherBytes
@@ -198,6 +241,8 @@ public struct LibraryScreen: View {
         self.fileURL = fileURL
         self.onSort = onSort
         self.onImportFiles = onImportFiles
+        self.onImportToLocal = onImportToLocal
+        self.onExportTracksToLocal = onExportTracksToLocal
         self.onAddTracks = onAddTracks
         self.onRate = onRate
         self.onGetInfo = onGetInfo
@@ -207,8 +252,15 @@ public struct LibraryScreen: View {
         self.onReencode = onReencode
         self.onArtwork = onArtwork
         self.onNewPlaylistWith = onNewPlaylistWith
+        self.onNewPlaylistWithFiles = onNewPlaylistWithFiles
         self.onRenamePlaylist = onRenamePlaylist
         self.onDeletePlaylist = onDeletePlaylist
+        self.onRevealInFinder = onRevealInFinder
+        self.onShowDiskModeHelp = onShowDiskModeHelp
+        self.onCheckDevices = onCheckDevices
+        self.onChooseMusicFolder = onChooseMusicFolder
+        self.onRevealMusicFolder = onRevealMusicFolder
+        self.onRefreshLocal = onRefreshLocal
         self.onPlay = onPlay
         self.onToggle = onToggle
         self.onPrevious = onPrevious
@@ -225,6 +277,7 @@ public struct LibraryScreen: View {
         self.onRepeat = onRepeat
         self.nowArtwork = nowArtwork
         self.onScrub = onScrub
+        self.onTransferProgress = onTransferProgress
         self.total = total
         self.upNext = upNext
         self.onPlayUpNext = onPlayUpNext
@@ -237,6 +290,8 @@ public struct LibraryScreen: View {
     private var activeBrowseValue: String? { mode.activeValue(browseValue, in: tracks) }
 
     private var shownTracks: [Track] { mode.filter(tracks, value: browseValue) }
+
+    private var isLocalSource: Bool { source == .localMusic }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -298,9 +353,37 @@ public struct LibraryScreen: View {
 
     /// iTunes 11's display: cover art on the left, then three evenly spaced
     /// lines (title, "Artist — Album", time and position), Up Next on the right.
+    /// When a file transfer is running and nothing is playing, shows the live
+    /// transfer progress right inside the silver LCD, just like iTunes 11.
     private var lcd: some View {
         LCDPanel {
-            if nowPlaying == nil {
+            if let tp = transferProgress, nowPlaying == nil {
+                VStack(spacing: 3) {
+                    Text(tp.title)
+                        .font(Font(iTunesTheme.bold(11)))
+                        .foregroundStyle(Color(nsColor: iTunesTheme.lcdText))
+                        .lineLimit(1)
+                    if !tp.currentItem.isEmpty {
+                        Text(tp.currentItem)
+                            .font(Font(iTunesTheme.text(10)))
+                            .foregroundStyle(Color(nsColor: iTunesTheme.lcdSubtext))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    HStack(spacing: 6) {
+                        TransferProgressBar(fraction: tp.effectiveFraction, height: 7)
+                        if let frac = tp.effectiveFraction {
+                            Text("\(Int((frac * 100).rounded()))%")
+                                .font(Font(iTunesTheme.text(10)))
+                                .monospacedDigit()
+                                .foregroundStyle(Color(nsColor: iTunesTheme.lcdSubtext))
+                                .frame(minWidth: 28, alignment: .trailing)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if nowPlaying == nil {
                 VStack(spacing: 3) {
                     Text(nowTitle)
                         .font(Font(iTunesTheme.text(12)))
@@ -378,17 +461,26 @@ public struct LibraryScreen: View {
 
     private var sourceColumn: some View {
         SourceList(
+            localFolderName: localFolderName,
             deviceName: deviceName,
+            unmountedIPodName: unmountedIPodName,
             playlists: playlists,
             selection: $source,
             enabled: interactionsEnabled,
             onImportFiles: onImportFiles,
             onAddTracks: onAddTracks,
+            onImportToLocal: onImportToLocal,
+            onExportTracksToLocal: onExportTracksToLocal,
             onRename: onRenamePlaylist,
             onDeletePlaylist: onDeletePlaylist,
-            onEject: onEject
+            onEject: onEject,
+            onShowDiskModeHelp: onShowDiskModeHelp,
+            onNewPlaylist: onNewPlaylist,
+            onChooseMusicFolder: onChooseMusicFolder,
+            onRevealMusicFolder: onRevealMusicFolder,
+            onRefreshLocal: onRefreshLocal
         ).playPause(onToggle)
-        .frame(width: 180)
+        .frame(width: 192)
         .background(Color(nsColor: iTunesTheme.sourceBackground))
     }
 
@@ -434,6 +526,13 @@ public struct LibraryScreen: View {
 
     private var songColumn: some View {
         VStack(spacing: 0) {
+            if let unmounted = unmountedIPodName, deviceName == nil {
+                DiskModeBanner(
+                    deviceName: unmounted,
+                    onShowInstructions: onShowDiskModeHelp,
+                    onCheckAgain: onCheckDevices
+                )
+            }
             viewSwitcher
             HStack(spacing: 0) {
                 if mode != .songs {
@@ -463,11 +562,15 @@ public struct LibraryScreen: View {
             fileURL: fileURL,
             onSort: onSort,
             onImportFiles: { urls in
-                let playlistID: UInt64? = {
-                    if case .playlist(let id) = source { return id }
-                    return nil
-                }()
-                onImportFiles(urls, playlistID)
+                if isLocalSource {
+                    onImportToLocal(urls)
+                } else {
+                    let playlistID: UInt64? = {
+                        if case .playlist(let id) = source { return id }
+                        return nil
+                    }()
+                    onImportFiles(urls, playlistID)
+                }
             },
             onRate: onRate,
             onGetInfo: onGetInfo,
@@ -475,6 +578,8 @@ public struct LibraryScreen: View {
                 if case .playlist = source { return true }
                 return false
             }(),
+            isLocalSource: isLocalSource,
+            deviceName: deviceName,
             onRemove: { ids in
                 if case .playlist(let id) = source {
                     onRemoveFromPlaylist(id, ids)
@@ -484,6 +589,10 @@ public struct LibraryScreen: View {
             },
             onDeleteFromDevice: onRemoveFromLibrary,
             onExport: onExport,
+            onCopyToLocalMusic: { ids in onExportTracksToLocal(Array(ids)) },
+            onCopyToDevice: { urls, playlistID in onImportFiles(urls, playlistID) },
+            onNewPlaylistWithFiles: onNewPlaylistWithFiles,
+            onRevealInFinder: onRevealInFinder,
             onReencode: onReencode,
             onArtwork: onArtwork,
             onAddToPlaylist: onAddTracks,
@@ -491,13 +600,15 @@ public struct LibraryScreen: View {
             onPlay: onPlay,
             onToggle: onToggle,
             unchecked: unchecked,
-            onScrub: onScrub
+            onScrub: onScrub,
+            onTransferProgress: onTransferProgress
         )
     }
 
     private var statusLine: String {
+        if let tp = transferProgress { return tp.detail }
         if !notice.isEmpty { return notice }
-        if showCapacity {
+        if showCapacity && !isLocalSource {
             return "\(summary), \(LibrarySummary.bytePhrase(freeBytes)) free"
         }
         return summary
@@ -515,26 +626,45 @@ public struct LibraryScreen: View {
 
     // MARK: Status bar
 
-    /// Add and action buttons under the sidebar, the library summary centered.
+    /// Add and action buttons under the sidebar, the library summary (or live
+    /// transfer progress bar) centered.
     private var bottomBar: some View {
         ZStack {
-            HStack(spacing: 6) {
-                if isBusy { ProgressView().controlSize(.mini) }
+            HStack(spacing: 8) {
+                if let tp = transferProgress {
+                    if let frac = tp.effectiveFraction {
+                        TransferProgressBar(fraction: frac, height: 7)
+                            .frame(width: 110)
+                    } else {
+                        ProgressView().controlSize(.mini)
+                    }
+                } else if isBusy {
+                    ProgressView().controlSize(.mini)
+                }
                 Text(statusLine)
                     .font(Font(iTunesTheme.text(11)))
-                    .foregroundStyle(notice.lowercased().contains("fail") ? Color(red: 0.55, green: 0.1, blue: 0.1) : Color(white: 0.15))
+                    .foregroundStyle(notice.lowercased().contains("fail") && transferProgress == nil
+                        ? Color(red: 0.55, green: 0.1, blue: 0.1)
+                        : Color(white: 0.15))
                     .shadow(color: Color.white.opacity(0.6), radius: 0, x: 0, y: 1)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            .padding(.leading, 190)
+            .padding(.leading, 200)
             .padding(.trailing, 20)
             HStack(spacing: 2) {
                 BarButton(symbol: "plus", help: "New Playlist", enabled: deviceName != nil && !isBusy, action: onNewPlaylist)
                 Menu {
-                    Button("New Playlist", action: onNewPlaylist)
+                    Button("New Playlist…", action: onNewPlaylist)
                         .disabled(deviceName == nil || isBusy)
                     Divider()
+                    Button("Choose Music Folder…", action: onChooseMusicFolder)
+                        .disabled(isBusy)
+                    Button("Show Music Folder in Finder", action: onRevealMusicFolder)
+                    Button("Refresh Music Folder", action: onRefreshLocal)
+                        .disabled(isBusy)
+                    Divider()
+                    Button("How to Turn On Disk Mode…", action: onShowDiskModeHelp)
                     Button("Eject iPod", action: onEject)
                         .disabled(deviceName == nil || isBusy)
                 } label: {

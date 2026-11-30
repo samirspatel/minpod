@@ -148,6 +148,7 @@ public struct ArtworkWriter {
             guard t.count >= 0x24, t[0] == 0x6d, t[1] == 0x68, t[2] == 0x6e, t[3] == 0x69 else { continue }
             let formatId = le32(t, O.mhniFormat)
             func i16(_ o: Int) -> Int { Int(Int16(bitPattern: UInt16(t[o]) | (UInt16(t[o + 1]) << 8))) }
+            let fileName = ithmbFileName(in: t) ?? "F\(formatId)_1.ithmb"
             out.append(ThumbFormat(
                 formatId: formatId,
                 contentWidth: i16(O.mhniWidth),
@@ -155,9 +156,33 @@ public struct ArtworkWriter {
                 vpad: i16(O.mhniVpad),
                 hpad: i16(O.mhniHpad),
                 imageSize: Int(le32(t, O.mhniSize)),
-                ithmbFile: "F\(formatId)_1.ithmb"
+                ithmbFile: fileName
             ))
         }
         return out
+    }
+
+    /// Extract the `.ithmb` leaf filename from the template `mhni`'s child `mhod`,
+    /// so split files (e.g. `F1060_2.ithmb`) append to the exact file referenced.
+    private func ithmbFileName(in mhniBytes: [UInt8]) -> String? {
+        guard let mhni = try? ChunkParser(mhniBytes).parse(),
+              mhni.magic == "mhni",
+              let strMhod = mhni.children.first(where: { $0.magic == "mhod" }),
+              strMhod.trailing.count >= 12 else { return nil }
+        // ArtworkDB string mhods start with byteLen(4), encoding(4), unk(4), then UTF-16LE or UTF-8.
+        let byteLen = Int(le32(strMhod.trailing, 0))
+        let encoding = le32(strMhod.trailing, 4)
+        let start = 12
+        guard byteLen > 0, start + byteLen <= strMhod.trailing.count else { return nil }
+        let raw = Array(strMhod.trailing[start..<start + byteLen])
+        let decoded: String?
+        if encoding == 2 {
+            decoded = String(bytes: raw, encoding: .utf16LittleEndian)
+        } else {
+            decoded = String(bytes: raw, encoding: .utf8) ?? String(bytes: raw, encoding: .utf16LittleEndian)
+        }
+        guard let leaf = decoded?.split(separator: ":").last.map(String.init),
+              !leaf.isEmpty, leaf.hasSuffix(".ithmb") else { return nil }
+        return leaf
     }
 }

@@ -104,13 +104,15 @@ enum TrackBuilder {
         mhit.setU32(at: MHIT.bitrate, meta.bitrate)
         resetInheritedFields(mhit, fileExtension: meta.fileExtension)
         // Stored as rate << 16 in 32 bits; anything above 65535 Hz would wrap
-        // (callers convert hi-res audio to 44.1 kHz first).
-        mhit.setU32(at: MHIT.sampleRate32, min(meta.sampleRate, 65535) << 16)
-        mhit.setU32(at: MHIT.sampleRate2, Float(meta.sampleRate).bitPattern) // must match
+        // (callers convert hi-res audio to 44.1 kHz first). Fall back to 44.1 kHz
+        // if a container omitted its sample rate so the iPod doesn't refuse playback.
+        let effectiveRate = meta.sampleRate > 0 ? meta.sampleRate : 44100
+        mhit.setU32(at: MHIT.sampleRate32, min(effectiveRate, 65535) << 16)
+        mhit.setU32(at: MHIT.sampleRate2, Float(effectiveRate).bitPattern) // must match
         mhit.setU32(at: MHIT.soundCheck, 0) // no sound-check data of our own
         // Total samples the iPod plays — cloning the template's value made songs
         // stop near the end; compute it and disable gapless trimming.
-        let samples = UInt64((Double(meta.durationMS) / 1000.0) * Double(meta.sampleRate))
+        let samples = UInt64((Double(meta.durationMS) / 1000.0) * Double(effectiveRate))
         mhit.setU64(at: MHIT.sampleCount, samples)
         mhit.setU32(at: MHIT.pregap, 0)
         mhit.setU32(at: MHIT.postgap, 0)
@@ -205,8 +207,10 @@ enum TrackBuilder {
     /// Build a master-playlist entry (mhip) referencing the new track.
     static func makePlaylistItem(template: Chunk, trackId: UInt32) -> Chunk {
         let mhip = template.deepCopy()
+        mhip.setU32(at: 0x10, 0)             // podcastgroupflag = 0
         mhip.setU32(at: MHIP.trackId, trackId)
         mhip.setU32(at: MHIP.timestamp, macTimeNow())
+        mhip.setU32(at: 0x20, 0)             // podcastgroupref = 0
         return mhip
     }
 

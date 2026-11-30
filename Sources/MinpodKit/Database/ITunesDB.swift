@@ -43,16 +43,19 @@ public final class ITunesDB {
     /// The first master/library playlist (kept for diagnostics).
     public var masterPlaylist: Chunk? { masterPlaylists.first }
 
-    /// Every library/master playlist in the database — identified by carrying
-    /// the type-52 sort indices. This iPod keeps one in BOTH the type-2 and
-    /// type-3 datasets; the browse menus read one of them, so a track must be
-    /// added to all of them or it stays invisible.
+    /// Every library/master playlist in the database — identified either by
+    /// carrying the type-52 sort indices (Classic / Nano 3G+) or by the
+    /// `is_master` header flag at 0x14 (Video 5G / Nano 1G-2G). Some iPods keep
+    /// one in BOTH the type-2 and type-3 datasets; a track must be added to all
+    /// of them or it stays invisible.
     public var masterPlaylists: [Chunk] {
         var result: [Chunk] = []
         for ds in root.children where ds.magic == "mhsd" {
-            guard let listHeader = ds.children.first else { continue }
+            let dsType = ds.u32(at: 12)
+            guard dsType == 2 || dsType == 3 else { continue }
+            guard let listHeader = ds.children.first(where: { $0.magic == "mhlp" }) else { continue }
             for pl in listHeader.children where pl.magic == "mhyp" {
-                if pl.children.contains(where: { $0.magic == "mhod" && $0.u32(at: 12) == 52 }) {
+                if isMaster(pl) || pl.children.contains(where: { $0.magic == "mhod" && $0.u32(at: 12) == 52 }) {
                     result.append(pl)
                 }
             }
@@ -152,9 +155,11 @@ public final class ITunesDB {
     private var playlistLists: [Chunk] {
         var out: [Chunk] = []
         for ds in root.children where ds.magic == "mhsd" {
+            let dsType = ds.u32(at: 12)
+            guard dsType == 2 || dsType == 3 else { continue }
             guard let mhlp = ds.children.first(where: { $0.magic == "mhlp" }) else { continue }
             if mhlp.children.contains(where: { pl in
-                pl.magic == "mhyp" && pl.children.contains { $0.magic == "mhod" && $0.u32(at: 12) == 52 }
+                pl.magic == "mhyp" && (isMaster(pl) || pl.children.contains { $0.magic == "mhod" && $0.u32(at: 12) == 52 })
             }) { out.append(mhlp) }
         }
         return out

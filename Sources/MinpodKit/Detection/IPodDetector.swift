@@ -1,15 +1,29 @@
 import Foundation
+import IOKit
 #if canImport(AppKit)
 import AppKit
 #endif
 
-/// Watches for mounted iPod volumes and reports the current set.
+/// Watches for mounted iPod volumes AND raw USB iPod connections (so Minpod can
+/// guide the user to enable Disk Mode if an iPod is plugged in without it).
 public final class IPodDetector {
     public var onChange: (([IPodDevice]) -> Void)?
+    public var onUSBChange: (([USBIPodInfo]) -> Void)?
+
+    private var notifyPort: IONotificationPortRef?
+    private var addedIterator: io_iterator_t = 0
+    private var removedIterator: io_iterator_t = 0
+    private var started = false
 
     public init() {}
 
+    deinit {
+        stop()
+    }
+
     public func start() {
+        guard !started else { return }
+        started = true
         #if canImport(AppKit)
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(volumesChanged),
@@ -19,10 +33,76 @@ public final class IPodDetector {
         nc.addObserver(self, selector: #selector(volumesChanged),
                        name: NSWorkspace.didRenameVolumeNotification, object: nil)
         #endif
+        startUSBNotifications()
+    }
+
+    public func stop() {
+        guard started else { return }
+        started = false
+        #if canImport(AppKit)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        #endif
+        if addedIterator != 0 {
+            IOObjectRelease(addedIterator)
+            addedIterator = 0
+        }
+        if removedIterator != 0 {
+            IOObjectRelease(removedIterator)
+            removedIterator = 0
+        }
+        if let port = notifyPort {
+            IONotificationPortDestroy(port)
+            notifyPort = nil
+        }
+    }
+
+    private func startUSBNotifications() {
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        notifyPort = port
+        let runLoopSource = IONotificationPortGetRunLoopSource(port).takeUnretainedValue()
+        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .defaultMode)
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let callback: IOServiceMatchingCallback = { refcon, iterator in
+            // Must drain the iterator so IOKit continues arming future notifications.
+            var svc = IOIteratorNext(iterator)
+            while svc != 0 {
+                IOObjectRelease(svc)
+                svc = IOIteratorNext(iterator)
+            }
+            guard let refcon else { return }
+            let detector = Unmanaged<IPodDetector>.fromOpaque(refcon).takeUnretainedValue()
+            detector.usbDevicesChanged()
+        }
+
+        if let matchAdd = IOServiceMatching("IOUSBHostDevice") {
+            let kr = IOServiceAddMatchingNotification(port, kIOMatchedNotification, matchAdd, callback, selfPtr, &addedIterator)
+            if kr == KERN_SUCCESS {
+                var svc = IOIteratorNext(addedIterator)
+                while svc != 0 { IOObjectRelease(svc); svc = IOIteratorNext(addedIterator) }
+            }
+        }
+        if let matchRemove = IOServiceMatching("IOUSBHostDevice") {
+            let kr = IOServiceAddMatchingNotification(port, kIOTerminatedNotification, matchRemove, callback, selfPtr, &removedIterator)
+            if kr == KERN_SUCCESS {
+                var svc = IOIteratorNext(removedIterator)
+                while svc != 0 { IOObjectRelease(svc); svc = IOIteratorNext(removedIterator) }
+            }
+        }
     }
 
     @objc private func volumesChanged() {
         onChange?(currentDevices())
+        onUSBChange?(connectedUSBIPods())
+    }
+
+    private func usbDevicesChanged() {
+        onUSBChange?(connectedUSBIPods())
+        onChange?(currentDevices())
+    }
+
+    public func connectedUSBIPods() -> [USBIPodInfo] {
+        FireWireGUID.connectedUSBIPods()
     }
 
     public func currentDevices() -> [IPodDevice] {
@@ -44,8 +124,9 @@ public final class IPodDetector {
         let name = resolvedName ?? url.lastPathComponent
         let deviceDir = url.appendingPathComponent("iPod_Control/Device")
         let info = DeviceInfo.read(deviceDir: deviceDir)
-        // SysInfo is frequently empty on modern iPods; fall back to the USB GUID.
-        let guid = info.firewireGUID ?? FireWireGUID.lookup()
+        // SysInfo is frequently empty on modern iPods; resolve the exact USB GUID
+        // for this mounted volume.
+        let guid = info.firewireGUID ?? FireWireGUID.lookup(forMountPoint: url)
         return IPodDevice(
             mountPoint: url,
             volumeName: name,

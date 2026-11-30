@@ -121,14 +121,24 @@ struct VolumeSlider: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: "speaker.fill")
-                .font(.system(size: 9))
-                .foregroundStyle(Color(nsColor: iTunesTheme.glyph))
+            Button { onChange(0) } label: {
+                Image(systemName: "speaker.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(Color(nsColor: iTunesTheme.glyph))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help("Mute")
             ThinSlider(value: volume, onChange: onChange)
                 .frame(width: 80)
-            Image(systemName: "speaker.wave.3.fill")
-                .font(.system(size: 9))
-                .foregroundStyle(Color(nsColor: iTunesTheme.glyph))
+            Button { onChange(1) } label: {
+                Image(systemName: "speaker.wave.3.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(Color(nsColor: iTunesTheme.glyph))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help("Maximum Volume")
         }
     }
 }
@@ -165,12 +175,89 @@ struct LCDProgress: View {
                     }
                     .onEnded { drag in
                         guard enabled else { return }
+                        let target = min(1, max(0, Double(drag.location.x / width)))
                         dragging = nil
-                        onSeek(min(1, max(0, Double(drag.location.x / width))))
+                        onSeek(target)
                     }
             )
         }
         .frame(height: 10)
+    }
+}
+
+/// Classic OS X Mountain Lion / iTunes 11 glossy blue determinate progress bar
+/// shown in the LCD and bottom status bar while copying/converting/exporting files.
+struct TransferProgressBar: View {
+    /// `0...1`, or `nil` for indeterminate.
+    var fraction: Double?
+    var height: CGFloat = 7
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 8)
+            let frac = min(1, max(0, fraction ?? 0))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(LinearGradient(
+                        colors: [Color(white: 0.84), Color(white: 0.94)],
+                        startPoint: .top, endPoint: .bottom
+                    ))
+                    .overlay(Capsule().strokeBorder(Color(white: 0.58), lineWidth: 0.7))
+                if fraction != nil {
+                    Capsule()
+                        .fill(LinearGradient(
+                            colors: [
+                                Color(red: 0.44, green: 0.72, blue: 0.98),
+                                Color(red: 0.18, green: 0.49, blue: 0.88),
+                                Color(red: 0.28, green: 0.60, blue: 0.94)
+                            ],
+                            startPoint: .top, endPoint: .bottom
+                        ))
+                        .frame(width: frac <= 0 ? 0 : max(height, width * frac))
+                        .animation(.easeOut(duration: 0.15), value: frac)
+                }
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+/// Non-intrusive OS X-style info bar displayed when a click-wheel iPod is
+/// plugged into USB with Disk Mode turned off.
+struct DiskModeBanner: View {
+    var deviceName: String
+    var onShowInstructions: () -> Void
+    var onCheckAgain: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(Color(red: 0.72, green: 0.44, blue: 0.04))
+            Text("\(deviceName) is connected, but Disk Mode is off. Turn on Disk Mode so Minpod can manage its music.")
+                .font(Font(iTunesTheme.text(11)))
+                .foregroundStyle(Color(white: 0.14))
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            Button("How to Turn On Disk Mode…", action: onShowInstructions)
+                .controlSize(.small)
+            Button("Check Again", action: onCheckAgain)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 0.99, green: 0.96, blue: 0.84),
+                    Color(red: 0.96, green: 0.91, blue: 0.74)
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
+        )
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color(red: 0.78, green: 0.69, blue: 0.44)).frame(height: 1)
+        }
     }
 }
 
@@ -338,17 +425,23 @@ struct FilterList: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        context.coordinator.choices = choices
-        context.coordinator.selection = selection
-        context.coordinator.onSelect = onSelect
-        context.coordinator.table?.reloadData()
+        let coord = context.coordinator
+        let choicesChanged = coord.choices != choices
+        coord.choices = choices
+        coord.selection = selection
+        coord.onSelect = onSelect
+        if choicesChanged {
+            coord.table?.reloadData()
+        }
         let index = selection.flatMap { choices.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
-        context.coordinator.applying = true
-        context.coordinator.table?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-        context.coordinator.applying = false
-        if let table = context.coordinator.table, let col = table.tableColumns.first {
+        if let table = coord.table, table.selectedRow != index || choicesChanged {
+            coord.applying = true
+            table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            coord.applying = false
+        }
+        if let table = coord.table, let col = table.tableColumns.first {
             let width = scroll.contentView.bounds.width
-            if width > 1 { col.width = width }
+            if width > 1 && abs(col.width - width) > 0.5 { col.width = width }
         }
     }
 

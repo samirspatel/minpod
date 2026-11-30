@@ -125,26 +125,55 @@ final class DragTests: XCTestCase {
         XCTAssertEqual(hostBox.imported.map(\.path), [dropped.path])
         XCTAssertNil(hostBox.importedPlaylist)
 
-        let source = findSourceTable(in: host)
+        let source = try XCTUnwrap(findSourceTable(in: host))
+        let coord = try XCTUnwrap(source.dataSource as? SourceList.Coordinator)
+        let localRow = try XCTUnwrap(coord.rows.firstIndex { if case .localMusic = $0 { return true }; return false })
+        let deviceRow = try XCTUnwrap(coord.rows.firstIndex { if case .music = $0 { return true }; return false })
+        let playlistRow = try XCTUnwrap(coord.rows.firstIndex { if case .playlist(1, _) = $0 { return true }; return false })
+
         let sourceInfo = FakeDraggingInfo(pasteboard: {
             let board = NSPasteboard(name: NSPasteboard.Name("minpod-source-\(UUID().uuidString)"))
             board.clearContents()
             board.writeObjects([dropped as NSURL])
             return board
         }())
-        XCTAssertEqual(source?.dataSource?.tableView?(source!, validateDrop: sourceInfo, proposedRow: 2, proposedDropOperation: .on), .copy)
-        XCTAssertEqual(source?.dataSource?.tableView?(source!, acceptDrop: sourceInfo, row: 2, dropOperation: .on), true)
+        XCTAssertEqual(source.dataSource?.tableView?(source, validateDrop: sourceInfo, proposedRow: playlistRow, proposedDropOperation: .on), .copy)
+        XCTAssertEqual(source.dataSource?.tableView?(source, acceptDrop: sourceInfo, row: playlistRow, dropOperation: .on), true)
         XCTAssertEqual(hostBox.importedPlaylist, 1)
 
+        // Finder files dropped onto Mac Music sidebar row import into Mac Music folder
+        XCTAssertEqual(source.dataSource?.tableView?(source, validateDrop: sourceInfo, proposedRow: localRow, proposedDropOperation: .on), .copy)
+        XCTAssertEqual(source.dataSource?.tableView?(source, acceptDrop: sourceInfo, row: localRow, dropOperation: .on), true)
+        XCTAssertEqual(hostBox.importedToLocal.map(\.path), [dropped.path])
+
+        // iPod track dragged to playlist adds to playlist; dragged to Mac Music exports to Mac; dragged to iPod itself is rejected
         let trackBoard = NSPasteboard(name: NSPasteboard.Name("minpod-tracks-\(UUID().uuidString)"))
         trackBoard.clearContents()
         let promise = TrackPromise.make(track: track(), sourceURL: file, delegate: TrackPromiseDelegate())
         XCTAssertTrue(trackBoard.writeObjects([promise]))
         let trackInfo = FakeDraggingInfo(pasteboard: trackBoard)
-        XCTAssertEqual(source?.dataSource?.tableView?(source!, acceptDrop: trackInfo, row: 2, dropOperation: .on), true)
+        XCTAssertEqual(source.dataSource?.tableView?(source, acceptDrop: trackInfo, row: playlistRow, dropOperation: .on), true)
         XCTAssertEqual(hostBox.addedToPlaylist?.0, 1)
         XCTAssertEqual(hostBox.addedToPlaylist?.1, [7])
-        XCTAssertEqual(source?.dataSource?.tableView?(source!, validateDrop: trackInfo, proposedRow: 1, proposedDropOperation: .on), [])
+        XCTAssertEqual(source.dataSource?.tableView?(source, validateDrop: trackInfo, proposedRow: deviceRow, proposedDropOperation: .on), [])
+        XCTAssertEqual(source.dataSource?.tableView?(source, validateDrop: trackInfo, proposedRow: localRow, proposedDropOperation: .on), .copy)
+        XCTAssertEqual(source.dataSource?.tableView?(source, acceptDrop: trackInfo, row: localRow, dropOperation: .on), true)
+        XCTAssertEqual(hostBox.exportedToLocal, [7])
+
+        // Mac Music local track dragged to iPod or iPod playlist transfers; dragged to Mac Music itself is rejected
+        let localBoard = NSPasteboard(name: NSPasteboard.Name("minpod-local-\(UUID().uuidString)"))
+        localBoard.clearContents()
+        XCTAssertTrue(localBoard.writeObjects([LocalFilePasteboardItem.make(url: dropped)]))
+        let localInfo = FakeDraggingInfo(pasteboard: localBoard)
+        XCTAssertEqual(source.dataSource?.tableView?(source, validateDrop: localInfo, proposedRow: localRow, proposedDropOperation: .on), [])
+        XCTAssertEqual(source.dataSource?.tableView?(source, validateDrop: localInfo, proposedRow: deviceRow, proposedDropOperation: .on), .copy)
+        XCTAssertEqual(source.dataSource?.tableView?(source, acceptDrop: localInfo, row: deviceRow, dropOperation: .on), true)
+        XCTAssertEqual(hostBox.imported.map(\.path), [dropped.path])
+        XCTAssertNil(hostBox.importedPlaylist)
+        XCTAssertEqual(source.dataSource?.tableView?(source, validateDrop: localInfo, proposedRow: playlistRow, proposedDropOperation: .on), .copy)
+        XCTAssertEqual(source.dataSource?.tableView?(source, acceptDrop: localInfo, row: playlistRow, dropOperation: .on), true)
+        XCTAssertEqual(hostBox.imported.map(\.path), [dropped.path])
+        XCTAssertEqual(hostBox.importedPlaylist, 1)
 
         window.display()
         let cg = CGWindowListCreateImage(
@@ -206,6 +235,89 @@ final class DragTests: XCTestCase {
         XCTAssertEqual(table.selectedRowIndexes, IndexSet(integer: 0))
     }
 
+    func testLocalFilePasteboardAndProgressReporting() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let localFile = dir.appendingPathComponent("mac-song.mp3")
+        try Data("local-audio".utf8).write(to: localFile)
+
+        // LocalFilePasteboardItem resolves as .localFiles (distinct from Finder .files)
+        let pb = NSPasteboard(name: NSPasteboard.Name("minpod-local-pb-\(UUID().uuidString)"))
+        pb.clearContents()
+        XCTAssertTrue(pb.writeObjects([LocalFilePasteboardItem.make(url: localFile)]))
+        if case .localFiles(let urls) = DropIntent.resolve(pasteboard: pb) {
+            XCTAssertEqual(urls.map(\.path), [localFile.path])
+        } else {
+            XCTFail("expected .localFiles intent")
+        }
+
+        // TrackPromiseDelegate reports TransferProgress when writing promises
+        let delegate = TrackPromiseDelegate()
+        let recorder = ProgressRecorder()
+        delegate.onProgress = { progress in recorder.record(progress) }
+        delegate.beginBatch(count: 1)
+        let promise = TrackPromise.make(track: track(), sourceURL: localFile, delegate: delegate)
+        let dest = dir.appendingPathComponent("out.mp3")
+        let done = expectation(description: "promise progress")
+        delegate.filePromiseProvider(promise, writePromiseTo: dest) { error in
+            XCTAssertNil(error)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+        let snapshots = recorder.snapshot()
+        XCTAssertTrue(snapshots.contains { $0?.phase == .exporting })
+        XCTAssertNil(snapshots.last ?? TransferProgress(phase: .exporting, completed: 0, total: 1, currentItem: ""))
+    }
+
+    func testLocalMusicTableRejectsSelfDropAndAcceptsFinderDrop() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("MAC.mp3")
+        try Data("mac".utf8).write(to: file)
+        let external = dir.appendingPathComponent("finder.mp3")
+        try Data("ext".utf8).write(to: external)
+
+        let hostBox = HostBox(file: file, source: .localMusic)
+        let host = NSHostingView(rootView: hostBox.view.frame(width: 980, height: 620))
+        host.frame = NSRect(x: 0, y: 0, width: 980, height: 620)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        let table = try XCTUnwrap(findSongTable(in: host))
+
+        // Dragging out of local music writes LocalFilePasteboardItem
+        let writer = try XCTUnwrap(table.dataSource?.tableView?(table, pasteboardWriterForRow: 0))
+        let dragPB = NSPasteboard(name: NSPasteboard.Name("minpod-local-drag-\(UUID().uuidString)"))
+        dragPB.clearContents()
+        XCTAssertTrue(dragPB.writeObjects([writer]))
+        if case .localFiles(let urls) = DropIntent.resolve(pasteboard: dragPB) {
+            XCTAssertEqual(urls.map(\.path), [file.path])
+        } else {
+            XCTFail("expected local music drag to write localFiles")
+        }
+
+        // Dropping localFiles back onto Local Music table is rejected
+        XCTAssertEqual(table.dataSource?.tableView?(table, validateDrop: FakeDraggingInfo(pasteboard: dragPB), proposedRow: 0, proposedDropOperation: .above), [])
+
+        // Dropping Finder files onto Local Music table copies them into Mac Music
+        let finderPB = NSPasteboard(name: NSPasteboard.Name("minpod-finder-local-\(UUID().uuidString)"))
+        finderPB.clearContents()
+        finderPB.writeObjects([external as NSURL])
+        let finderInfo = FakeDraggingInfo(pasteboard: finderPB)
+        XCTAssertEqual(table.dataSource?.tableView?(table, validateDrop: finderInfo, proposedRow: 0, proposedDropOperation: .above), .copy)
+        XCTAssertEqual(table.dataSource?.tableView?(table, acceptDrop: finderInfo, row: -1, dropOperation: .on), true)
+        XCTAssertEqual(hostBox.importedToLocal.map(\.path), [external.path])
+    }
+
     private func arrowEvent(keyCode: UInt16, window: NSWindow) throws -> NSEvent {
         let chars = keyCode == 125 ? "\u{F701}" : "\u{F700}"
         return try XCTUnwrap(NSEvent.keyEvent(
@@ -243,15 +355,21 @@ final class DragTests: XCTestCase {
 private final class HostBox {
     var imported: [URL] = []
     var importedPlaylist: UInt64?
+    var importedToLocal: [URL] = []
+    var exportedToLocal: [UInt32] = []
     var addedToPlaylist: (UInt64, [UInt32])?
     let file: URL
+    let source: SourceItem
 
-    init(file: URL) { self.file = file }
+    init(file: URL, source: SourceItem = .library) {
+        self.file = file
+        self.source = source
+    }
 
     var view: LibraryScreen {
         LibraryScreen(
             deviceName: "My iPod",
-            source: .constant(.library),
+            source: .constant(source),
             selection: .constant([7]),
             search: .constant(""),
             playlists: [ITunesDB.PlaylistInfo(id: 1, name: "Road Songs", trackIds: [7])],
@@ -285,6 +403,12 @@ private final class HostBox {
                 self.imported = urls
                 self.importedPlaylist = playlist
             },
+            onImportToLocal: { urls in
+                self.importedToLocal = urls
+            },
+            onExportTracksToLocal: { ids in
+                self.exportedToLocal = ids
+            },
             onAddTracks: { id, trackIDs in self.addedToPlaylist = (id, trackIDs) },
             onRate: { _, _ in },
             onGetInfo: { _ in },
@@ -308,6 +432,13 @@ private final class HostBox {
             unchecked: .constant([])
         )
     }
+}
+
+private final class ProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [TransferProgress?] = []
+    func record(_ p: TransferProgress?) { lock.withLock { items.append(p) } }
+    func snapshot() -> [TransferProgress?] { lock.withLock { items } }
 }
 
 private final class FakeDraggingInfo: NSObject, NSDraggingInfo {

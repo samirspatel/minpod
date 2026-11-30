@@ -21,10 +21,25 @@ struct MinpodApp: App {
                 }
                 .keyboardShortcut("n")
                 .disabled(model.device == nil || model.isBusy)
-                Button("Add to Library…") { model.chooseAndAddFiles() }
-                    .keyboardShortcut("o")
-                    .disabled(model.device == nil || model.isBusy)
+                Button("Add to Library…") {
+                    NotificationCenter.default.post(name: .minpodAddFiles, object: nil)
+                }
+                .keyboardShortcut("o")
+                .disabled(model.isBusy)
                 Divider()
+                Button("Choose Music Folder…") {
+                    NotificationCenter.default.post(name: .minpodChooseMusicFolder, object: nil)
+                }
+                .disabled(model.isBusy)
+                Button("Refresh Music Folder") {
+                    NotificationCenter.default.post(name: .minpodRefreshLocal, object: nil)
+                }
+                .keyboardShortcut("r")
+                .disabled(model.isBusy)
+                Divider()
+                Button("How to Turn On Disk Mode…") {
+                    NotificationCenter.default.post(name: .minpodDiskModeHelp, object: nil)
+                }
                 Button("Eject iPod") { model.eject() }
                     .keyboardShortcut("e")
                     .disabled(model.device == nil || model.isBusy)
@@ -35,6 +50,19 @@ struct MinpodApp: App {
                 }
                 .keyboardShortcut("i")
                 .disabled(model.device == nil || model.isBusy)
+            }
+            CommandMenu("Controls") {
+                Button("Previous") { model.previousTrack() }
+                    .disabled(model.nowPlaying == nil)
+                Button("Next") { model.nextTrack() }
+                    .disabled(model.nowPlaying == nil)
+                Divider()
+                Button(model.shuffle ? "Turn Off Shuffle" : "Turn On Shuffle") {
+                    model.toggleShuffle()
+                }
+                Button("Cycle Repeat Mode") {
+                    model.cycleRepeat()
+                }
             }
         }
     }

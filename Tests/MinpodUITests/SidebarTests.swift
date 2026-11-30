@@ -37,6 +37,7 @@ final class SidebarTests: XCTestCase {
         let coord = sidebar.dataSource as! SourceList.Coordinator
         return coord.rows.firstIndex {
             switch ($0, item) {
+            case (.localMusic, .localMusic): return true
             case (.music, .library): return true
             case (.playlist(let id, _), .playlist(let want)): return id == want
             default: return false
@@ -65,7 +66,8 @@ final class SidebarTests: XCTestCase {
 
     func testClickingTheHeaderChangesNothing() {
         click(row(of: .playlist(2)))
-        click(0) // DEVICES
+        click(0) // LIBRARY header
+        click(2) // DEVICES header
         XCTAssertEqual(state.source, .playlist(2))
         XCTAssertEqual(sidebar.selectedRowIndexes, IndexSet(integer: row(of: .playlist(2))))
         assertOnlyRowPainted(row(of: .playlist(2)))
@@ -98,10 +100,28 @@ final class SidebarTests: XCTestCase {
         key(126)
         key(126)
         XCTAssertEqual(state.source, .library)
-        key(126) // can't move onto the header
-        XCTAssertEqual(state.source, .library)
-        XCTAssertEqual(sidebar.selectedRowIndexes, IndexSet(integer: row(of: .library)))
-        assertOnlyRowPainted(row(of: .library))
+        key(126) // skips DEVICES header onto local Mac Music
+        XCTAssertEqual(state.source, .localMusic)
+        key(126) // can't move onto the LIBRARY header
+        XCTAssertEqual(state.source, .localMusic)
+        XCTAssertEqual(sidebar.selectedRowIndexes, IndexSet(integer: row(of: .localMusic)))
+        assertOnlyRowPainted(row(of: .localMusic))
+    }
+
+    func testDiskModeWarningRowOpensGuideWithoutChangingSelection() {
+        state.source = .localMusic
+        state.deviceName = nil
+        state.unmountedIPodName = "iPod classic"
+        settle(0.2)
+        let coord = sidebar.dataSource as! SourceList.Coordinator
+        let diskRow = coord.rows.firstIndex {
+            if case .diskModeWarning = $0 { return true }
+            return false
+        }!
+        click(diskRow)
+        XCTAssertTrue(state.diskModeHelpShown)
+        XCTAssertEqual(state.source, .localMusic)
+        XCTAssertEqual(sidebar.selectedRowIndexes, IndexSet(integer: row(of: .localMusic)))
     }
 
     // MARK: helpers
@@ -182,6 +202,9 @@ final class SidebarTests: XCTestCase {
 
 @MainActor
 final class SidebarState: ObservableObject {
+    @Published var deviceName: String? = "My iPod"
+    @Published var unmountedIPodName: String? = nil
+    @Published var diskModeHelpShown = false
     @Published var source: SourceItem = .library
     @Published var selection = Set<UInt32>()
     @Published var playlists: [ITunesDB.PlaylistInfo] = [
@@ -209,8 +232,9 @@ private struct SidebarHarness: View {
 
     var body: some View {
         LibraryScreen(
-            deviceName: "My iPod", source: $state.source, selection: $state.selection, search: .constant(""),
-            playlists: state.playlists, tracks: state.tracks(for: state.source), sortKey: nil, sortAscending: true,
+            deviceName: state.deviceName, unmountedIPodName: state.unmountedIPodName,
+            source: $state.source, selection: $state.selection, search: .constant(""),
+            playlists: state.deviceName == nil ? [] : state.playlists, tracks: state.tracks(for: state.source), sortKey: nil, sortAscending: true,
             nowPlaying: nil, isPlaying: false, progress: 0, elapsed: "0:00", remaining: "-0:00",
             nowTitle: "My iPod", nowArtist: "12 songs", summary: "", notice: "", isBusy: false,
             interactionsEnabled: true, audioBytes: 0, otherBytes: 0, freeBytes: 0, showCapacity: false,
@@ -218,6 +242,7 @@ private struct SidebarHarness: View {
             onAddTracks: { _, _ in }, onRate: { _, _ in }, onGetInfo: { _ in }, onRemoveFromLibrary: { _ in },
             onRemoveFromPlaylist: { _, _ in }, onExport: { _ in }, onReencode: { _ in }, onArtwork: { _ in },
             onNewPlaylistWith: { _ in }, onRenamePlaylist: { _ in }, onDeletePlaylist: { _ in },
+            onShowDiskModeHelp: { state.diskModeHelpShown = true },
             onPlay: { _ in }, onToggle: {}, onPrevious: {}, onNext: {}, onSeek: { _ in }, onEject: {},
             onNewPlaylist: {}, volume: 0.5, onVolume: { _ in }, unchecked: .constant([])
         )

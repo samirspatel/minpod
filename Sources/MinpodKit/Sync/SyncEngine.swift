@@ -1,9 +1,23 @@
 import Foundation
 
 public struct SyncResult: Sendable {
-    public var added: [String]          // titles successfully added
-    public var addedTrackIds: [UInt32]  // ids of those songs, same order as `added`
+    public var added: [String]             // titles successfully copied onto the iPod
+    public var addedTrackIds: [UInt32]     // ids of newly added songs, same order as `added`
+    /// Ids of all dropped songs that now live on the iPod (both newly added and
+    /// ones that were already on the iPod) — used so dragging onto a playlist
+    /// still adds songs that were already synced to the library.
+    public var matchedTrackIds: [UInt32]
+    public var addedToPlaylistCount: Int
     public var skipped: [(String, String)] // (file, reason)
+
+    public init(added: [String], addedTrackIds: [UInt32], matchedTrackIds: [UInt32] = [],
+                addedToPlaylistCount: Int = 0, skipped: [(String, String)]) {
+        self.added = added
+        self.addedTrackIds = addedTrackIds
+        self.matchedTrackIds = matchedTrackIds.isEmpty ? addedTrackIds : matchedTrackIds
+        self.addedToPlaylistCount = addedToPlaylistCount
+        self.skipped = skipped
+    }
 }
 
 public enum SyncError: Error, CustomStringConvertible {
@@ -41,9 +55,13 @@ public struct SyncEngine {
         self.device = device
     }
 
-    /// Add the given audio files. Reads the current DB fresh, mutates it, applies
-    /// the checksum, and writes atomically after backing up the original.
-    public func add(files: [URL]) async throws -> SyncResult {
+    /// Add the given audio files (and optionally add them — plus any matching
+    /// tracks already on the iPod — to `playlistID` in a single atomic DB write).
+    public func add(
+        files: [URL],
+        toPlaylist playlistID: UInt64? = nil,
+        onProgress: (@Sendable (TransferProgress) -> Void)? = nil
+    ) async throws -> SyncResult {
         guard fm.fileExists(atPath: device.iTunesDBURL.path) else { throw SyncError.databaseMissing }
 
         let (db, playData) = try readForWrite()
@@ -52,6 +70,7 @@ public struct SyncEngine {
         var nextId = db.nextTrackId
         var added: [String] = []
         var addedTrackIds: [UInt32] = []
+        var matchedTrackIds: [UInt32] = []
         var skipped: [(String, String)] = []
         var copiedFiles: [URL] = [] // for rollback on failure
         var tempFiles: [URL] = []   // converted files to clean up
@@ -60,49 +79,106 @@ public struct SyncEngine {
 
         // Drops may include folders; flatten to individual audio files.
         let inputs = Self.expandToAudioFiles(files)
-        // For duplicate detection (title + artist, case-insensitive).
-        var seenKeys = Set(db.tracks.map { Self.dupKey($0.title, $0.artist, $0.album) })
+        let total = inputs.count
+        // Map dupKey -> existing track ID on the iPod.
+        var existingByKey: [String: UInt32] = [:]
+        for t in db.tracks {
+            let k = Self.dupKey(t.title, t.artist, t.album)
+            if existingByKey[k] == nil { existingByKey[k] = t.id }
+        }
 
-        for input in inputs {
+        // Reserve 90% of progress bar for file copy/convert, 10% for artwork & DB save.
+        let fileShare = 0.90
+
+        for (index, input) in inputs.enumerated() {
+            let displayName = input.lastPathComponent
+            let extOrig = input.pathExtension.lowercased()
+            let needsTranscode = !AudioMetadata.supportedExtensions.contains(extOrig)
+
+            // Read tags & artwork BEFORE any conversion so metadata/cover art
+            // survive transcoding and duplicates are skipped without converting.
+            let origMeta = await AudioMetadata.read(url: input)
+            let origKey = Self.dupKey(origMeta.title, origMeta.artist, origMeta.album)
+            if let existingID = existingByKey[origKey] {
+                matchedTrackIds.append(existingID)
+                skipped.append((displayName, "already on iPod"))
+                onProgress?(TransferProgress(
+                    phase: .copying,
+                    completed: index + 1,
+                    total: total,
+                    currentItem: displayName,
+                    fraction: (Double(index + 1) / Double(max(1, total))) * fileShare
+                ))
+                continue
+            }
+
             var src = input
-            var ext = input.pathExtension.lowercased()
-            // Convert formats the iPod can't play (e.g. FLAC) to AAC.
-            if !AudioMetadata.supportedExtensions.contains(ext) {
+            var ext = extOrig
+            var meta = origMeta
+
+            if needsTranscode {
+                onProgress?(TransferProgress(
+                    phase: .converting,
+                    completed: index,
+                    total: total,
+                    currentItem: displayName,
+                    fraction: (Double(index) / Double(max(1, total))) * fileShare
+                ))
                 if let converted = await AudioConverter.toM4A(input) {
-                    src = converted; ext = "m4a"; tempFiles.append(converted)
+                    src = converted
+                    ext = "m4a"
+                    tempFiles.append(converted)
+                    var convMeta = await AudioMetadata.read(url: converted)
+                    // Preserve original metadata & artwork if conversion stripped them.
+                    let tempBase = converted.deletingPathExtension().lastPathComponent
+                    if convMeta.title.isEmpty || convMeta.title == tempBase {
+                        convMeta.title = origMeta.title.isEmpty
+                            ? input.deletingPathExtension().lastPathComponent
+                            : origMeta.title
+                    }
+                    if convMeta.artist.isEmpty { convMeta.artist = origMeta.artist }
+                    if convMeta.album.isEmpty { convMeta.album = origMeta.album }
+                    if convMeta.genre.isEmpty { convMeta.genre = origMeta.genre }
+                    if convMeta.trackNumber == 0 { convMeta.trackNumber = origMeta.trackNumber }
+                    if convMeta.trackTotal == 0 { convMeta.trackTotal = origMeta.trackTotal }
+                    if convMeta.year == 0 { convMeta.year = origMeta.year }
+                    if convMeta.artworkData == nil { convMeta.artworkData = origMeta.artworkData }
+                    meta = convMeta
                 } else {
-                    skipped.append((input.lastPathComponent, "unsupported format .\(ext)"))
+                    skipped.append((displayName, "unsupported format .\(extOrig)"))
                     continue
                 }
             }
+
             do {
-                var meta = await AudioMetadata.read(url: src)
-                // For converted files the fallback title is the temp filename;
-                // use the original file's name instead (tags, if any, survive).
-                if src != input {
-                    let tempBase = src.deletingPathExtension().lastPathComponent
-                    if meta.title == tempBase { meta.title = input.deletingPathExtension().lastPathComponent }
-                }
                 guard meta.isPlayable else {
-                    skipped.append((input.lastPathComponent, "not a playable audio file"))
+                    skipped.append((displayName, "not a playable audio file"))
                     continue
                 }
                 guard meta.fileSize < UInt32.max else {
-                    skipped.append((input.lastPathComponent, "too large for an iPod (over 4 GB)"))
+                    skipped.append((displayName, "too large for an iPod (over 4 GB)"))
                     continue
                 }
-                // Check before any (slow) conversion.
+                // Re-check dupKey in case converted metadata differed from unreadable container tags.
                 let key = Self.dupKey(meta.title, meta.artist, meta.album)
-                if seenKeys.contains(key) {
-                    skipped.append((input.lastPathComponent, "already on iPod"))
+                if let existingID = existingByKey[key] {
+                    matchedTrackIds.append(existingID)
+                    skipped.append((displayName, "already on iPod"))
                     continue
                 }
                 // These iPods play up to 48 kHz; convert hi-res audio to 44.1 kHz AAC.
                 if meta.sampleRate > 48000 {
+                    onProgress?(TransferProgress(
+                        phase: .converting,
+                        completed: index,
+                        total: total,
+                        currentItem: displayName,
+                        fraction: ((Double(index) + 0.25) / Double(max(1, total))) * fileShare
+                    ))
                     let tmp = fm.temporaryDirectory.appendingPathComponent("minpod-\(UUID().uuidString).m4a")
                     tempFiles.append(tmp) // cleaned up even if conversion fails halfway
                     guard runAfconvert(input: src, output: tmp, sampleRate: 44100, bitrate: 256000) else {
-                        skipped.append((input.lastPathComponent, "couldn't convert \(meta.sampleRate / 1000) kHz audio"))
+                        skipped.append((displayName, "couldn't convert \(meta.sampleRate / 1000) kHz audio"))
                         continue
                     }
                     let converted = await AudioMetadata.read(url: tmp)
@@ -114,27 +190,72 @@ public struct SyncEngine {
                     meta.fileSize = converted.fileSize
                     meta.fileExtension = "m4a"
                 }
+
+                let itemTitle = meta.title
+                onProgress?(TransferProgress(
+                    phase: .copying,
+                    completed: index,
+                    total: total,
+                    currentItem: itemTitle,
+                    fraction: ((Double(index) + 0.35) / Double(max(1, total))) * fileShare
+                ))
+
                 let (destURL, ipodPath) = try destination(forExtension: ext)
-                try fm.copyItem(at: src, to: destURL)
+                try LocalLibrary.copyItemWithProgress(from: src, to: destURL) { fileFrac in
+                    let overall = ((Double(index) + 0.35 + 0.65 * fileFrac) / Double(max(1, total))) * fileShare
+                    onProgress?(TransferProgress(
+                        phase: .copying,
+                        completed: index,
+                        total: total,
+                        currentItem: itemTitle,
+                        fraction: overall
+                    ))
+                }
                 copiedFiles.append(destURL)
 
                 let dbid = UInt64.random(in: 1...UInt64.max)
                 let artSize = meta.artworkData.map { UInt32($0.count) }
                 try db.insertTrack(id: nextId, dbid: dbid, meta: meta, ipodPath: ipodPath, artworkSize: artSize)
                 if let art = meta.artworkData { artItems.append((dbid, art)) }
-                seenKeys.insert(key)
+                existingByKey[key] = nextId
                 added.append(meta.title)
                 addedTrackIds.append(nextId)
+                matchedTrackIds.append(nextId)
                 nextId += 1
             } catch {
-                skipped.append((input.lastPathComponent, error.localizedDescription))
+                skipped.append((displayName, error.localizedDescription))
             }
         }
 
-        guard !added.isEmpty else { return SyncResult(added: added, addedTrackIds: addedTrackIds, skipped: skipped) }
+        // Check if we also need to add matched tracks (including already-on-iPod ones) to a playlist.
+        var addedToPlaylistCount = 0
+        if let playlistID, !matchedTrackIds.isEmpty {
+            let before = Set(db.userPlaylists.first(where: { $0.id == playlistID })?.trackIds ?? [])
+            db.addToPlaylist(id: playlistID, trackIds: matchedTrackIds)
+            let after = Set(db.userPlaylists.first(where: { $0.id == playlistID })?.trackIds ?? [])
+            addedToPlaylistCount = after.subtracting(before).count
+        }
+
+        // If neither new songs were copied nor playlist membership changed, leave the DB untouched.
+        guard !added.isEmpty || addedToPlaylistCount > 0 else {
+            return SyncResult(
+                added: added,
+                addedTrackIds: addedTrackIds,
+                matchedTrackIds: matchedTrackIds,
+                addedToPlaylistCount: 0,
+                skipped: skipped
+            )
+        }
 
         // Write album art (best-effort: failure shouldn't block the music sync).
         if !artItems.isEmpty {
+            onProgress?(TransferProgress(
+                phase: .artwork,
+                completed: total,
+                total: total,
+                currentItem: "",
+                fraction: 0.92
+            ))
             do {
                 let writer = ArtworkWriter(device: device)
                 try writer.addImages(artItems)
@@ -154,10 +275,20 @@ public struct SyncEngine {
             }
         }
 
-        db.syncMasterPlaylists() // heal any master playlist left out of sync
-        db.repairSampleRates()   // heal any stale secondary sample-rate fields
-        db.repairSampleCounts()  // heal any stale sample counts / gapless trims
-        db.rebuildIndexes()
+        onProgress?(TransferProgress(
+            phase: .savingDatabase,
+            completed: total,
+            total: total,
+            currentItem: "",
+            fraction: 0.96
+        ))
+
+        if !added.isEmpty {
+            db.syncMasterPlaylists() // heal any master playlist left out of sync
+            db.repairSampleRates()   // heal any stale secondary sample-rate fields
+            db.repairSampleCounts()  // heal any stale sample counts / gapless trims
+            db.rebuildIndexes()
+        }
         var bytes = db.serialize()
         do {
             try scheme.apply(to: &bytes, firewireGUID: device.firewireGUID)
@@ -167,7 +298,22 @@ public struct SyncEngine {
             for url in copiedFiles { try? fm.removeItem(at: url) }
             throw error
         }
-        return SyncResult(added: added, addedTrackIds: addedTrackIds, skipped: skipped)
+
+        onProgress?(TransferProgress(
+            phase: .savingDatabase,
+            completed: total,
+            total: total,
+            currentItem: "",
+            fraction: 1.0
+        ))
+
+        return SyncResult(
+            added: added,
+            addedTrackIds: addedTrackIds,
+            matchedTrackIds: matchedTrackIds,
+            addedToPlaylistCount: addedToPlaylistCount,
+            skipped: skipped
+        )
     }
 
     /// Remove tracks from the iPod: drop them from the database and every
@@ -213,7 +359,7 @@ public struct SyncEngine {
             guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
             if isDir.boolValue {
                 let e = fm.enumerator(at: url, includingPropertiesForKeys: nil,
-                                      options: [.skipsHiddenFiles])
+                                      options: [.skipsHiddenFiles, .skipsPackageDescendants])
                 while let f = e?.nextObject() as? URL {
                     if exts.contains(f.pathExtension.lowercased()) { out.append(f) }
                 }
@@ -250,25 +396,50 @@ public struct SyncEngine {
         try writeDatabase(bytes, clearingPlayCounts: playData)
     }
 
-    /// Copy selected tracks off the iPod into `dir`, named "Artist - Title.ext".
+    /// Copy selected tracks off the iPod into `dir`, named "Artist - Title.ext",
+    /// reporting live progress.
     @discardableResult
-    public func export(trackIds: Set<UInt32>, to dir: URL) throws -> Int {
+    public func export(
+        trackIds: Set<UInt32>,
+        to dir: URL,
+        onProgress: (@Sendable (TransferProgress) -> Void)? = nil
+    ) throws -> Int {
         let db = try ITunesDB.read(from: device)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let selected = db.tracks.filter { trackIds.contains($0.id) }
+        let total = selected.count
         var n = 0
-        for t in db.tracks where trackIds.contains(t.id) {
+        for (index, t) in selected.enumerated() {
             guard let srcURL = audioFileURL(forIPodPath: t.ipodPath) else { continue }
             let named = TrackExport.fileName(for: t)
-            var destURL = dir.appendingPathComponent(named)
-            var i = 1
-            while fm.fileExists(atPath: destURL.path) {
-                let stem = (named as NSString).deletingPathExtension
-                let ext = (named as NSString).pathExtension
-                let next = "\(stem) (\(i))"
-                destURL = dir.appendingPathComponent(ext.isEmpty ? next : "\(next).\(ext)")
-                i += 1
+            onProgress?(TransferProgress(
+                phase: .exporting,
+                completed: index,
+                total: total,
+                currentItem: t.title,
+                fraction: Double(index) / Double(max(1, total))
+            ))
+            let destURL = LocalLibrary.uniqueDestination(forFileName: named, in: dir)
+            try LocalLibrary.copyItemWithProgress(from: srcURL, to: destURL) { fileFrac in
+                let overall = (Double(index) + fileFrac) / Double(max(1, total))
+                onProgress?(TransferProgress(
+                    phase: .exporting,
+                    completed: index,
+                    total: total,
+                    currentItem: t.title,
+                    fraction: overall
+                ))
             }
-            try fm.copyItem(at: srcURL, to: destURL)
             n += 1
+        }
+        if total > 0 {
+            onProgress?(TransferProgress(
+                phase: .exporting,
+                completed: total,
+                total: total,
+                currentItem: "",
+                fraction: 1.0
+            ))
         }
         return n
     }
@@ -311,17 +482,33 @@ public struct SyncEngine {
     /// Re-encode the given tracks' on-device files to AAC at `sampleRate`
     /// (default 44.1 kHz) and update the database. Returns the number re-encoded.
     @discardableResult
-    public func reencode(trackIds: Set<UInt32>, sampleRate: Int = 44100, bitrate: Int = 256000) throws -> Int {
+    public func reencode(
+        trackIds: Set<UInt32>,
+        sampleRate: Int = 44100,
+        bitrate: Int = 256000,
+        onProgress: (@Sendable (TransferProgress) -> Void)? = nil
+    ) throws -> Int {
         let (db, playData) = try readForWrite()
         let scheme = try checkedScheme(db)
 
+        let targets = db.trackChunks.filter { trackIds.contains($0.u32(at: 16)) }
+        let total = targets.count
         var count = 0
         var oldPaths: [String] = []
         var newFiles: [URL] = [] // rolled back if anything fails
         do {
-            for mhit in db.trackChunks where trackIds.contains(mhit.u32(at: 16)) {
-                let oldPath = Track.from(mhit: mhit).ipodPath
+            for (index, mhit) in targets.enumerated() {
+                let track = Track.from(mhit: mhit)
+                let oldPath = track.ipodPath
                 guard let oldURL = audioFileURL(forIPodPath: oldPath) else { continue }
+
+                onProgress?(TransferProgress(
+                    phase: .reencoding,
+                    completed: index,
+                    total: total,
+                    currentItem: track.title,
+                    fraction: (Double(index) / Double(max(1, total))) * 0.92
+                ))
 
                 let tmp = fm.temporaryDirectory.appendingPathComponent("minpod-\(UUID().uuidString).m4a")
                 defer { try? fm.removeItem(at: tmp) }
@@ -329,7 +516,16 @@ public struct SyncEngine {
                       fm.fileExists(atPath: tmp.path) else { continue }
 
                 let (newURL, newIPodPath) = try destination(forExtension: "m4a")
-                try fm.copyItem(at: tmp, to: newURL)
+                try LocalLibrary.copyItemWithProgress(from: tmp, to: newURL) { fileFrac in
+                    let overall = ((Double(index) + 0.5 + 0.5 * fileFrac) / Double(max(1, total))) * 0.92
+                    onProgress?(TransferProgress(
+                        phase: .reencoding,
+                        completed: index,
+                        total: total,
+                        currentItem: track.title,
+                        fraction: overall
+                    ))
+                }
                 newFiles.append(newURL)
 
                 let bytesOnDisk = (try? fm.attributesOfItem(atPath: newURL.path)[.size] as? Int) ?? 0
@@ -359,6 +555,14 @@ public struct SyncEngine {
             }
             guard count > 0 else { return 0 }
 
+            onProgress?(TransferProgress(
+                phase: .savingDatabase,
+                completed: total,
+                total: total,
+                currentItem: "",
+                fraction: 0.96
+            ))
+
             db.rebuildIndexes()
             var bytes = db.serialize()
             try scheme.apply(to: &bytes, firewireGUID: device.firewireGUID)
@@ -372,6 +576,13 @@ public struct SyncEngine {
         for path in oldPaths where !stillReferenced.contains(path) {
             if let url = audioFileURL(forIPodPath: path) { try? fm.removeItem(at: url) }
         }
+        onProgress?(TransferProgress(
+            phase: .savingDatabase,
+            completed: total,
+            total: total,
+            currentItem: "",
+            fraction: 1.0
+        ))
         return count
     }
 
@@ -465,7 +676,14 @@ public struct SyncEngine {
 
     private func musicFolder() throws -> String {
         let existing = (try? fm.contentsOfDirectory(atPath: device.musicDir.path)) ?? []
-        let fFolders = existing.filter { $0.hasPrefix("F") && $0.count == 3 }
+        let fFolders = existing.filter { name in
+            guard name.count == 3,
+                  let first = name.first, first == "F" || first == "f",
+                  name.dropFirst().allSatisfy(\.isNumber) else { return false }
+            var isDir: ObjCBool = false
+            let full = device.musicDir.appendingPathComponent(name).path
+            return fm.fileExists(atPath: full, isDirectory: &isDir) && isDir.boolValue
+        }
         if let pick = fFolders.randomElement() { return pick }
         let folder = "F00"
         try fm.createDirectory(at: device.musicDir.appendingPathComponent(folder),

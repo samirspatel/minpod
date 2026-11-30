@@ -98,6 +98,7 @@ public enum iTunesTheme {
 }
 
 public enum SourceItem: Hashable {
+    case localMusic
     case library
     case playlist(UInt64)
 }
@@ -105,4 +106,7 @@ public enum SourceItem: Hashable {
 extension Notification.Name {
     public static let minpodGetInfo = Notification.Name("minpodGetInfo")
     public static let minpodNewPlaylist = Notification.Name("minpodNewPlaylist")
+    public static let minpodDiskModeHelp = Notification.Name("minpodDiskModeHelp")
+    public static let minpodChooseMusicFolder = Notification.Name("minpodChooseMusicFolder")
+    public static let minpodRefreshLocal = Notification.Name("minpodRefreshLocal")
 }
