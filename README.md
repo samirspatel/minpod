@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="assets/cover.png" width="280" alt="Minpod" />
-
 # Minpod
 
 **A macOS music manager for your click-wheel iPod that looks and works like iTunes 11 — no iTunes required.**
